@@ -10,7 +10,7 @@
 
 ## 下载
 
-当前版本为 **0.7.8 / build 26**。
+当前版本为 **0.7.9 / build 27**。
 
 | 平台 | 安装包 | 安装方式 |
 |---|---|---|
@@ -18,9 +18,9 @@
 | Windows x64（推荐） | [Windows 安装器](https://pagebridge.modusignal.cn/download/windows-x64-setup.exe)（约 90 MB）· [SHA-256](https://pagebridge.modusignal.cn/download/windows-x64-setup.exe.sha256) | 按向导安装，默认装到当前用户目录，无需管理员权限 |
 | Windows x64（便携） | [Windows 便携 ZIP](https://pagebridge.modusignal.cn/download/windows-x64.zip)（约 130 MB）· [SHA-256](https://pagebridge.modusignal.cn/download/windows-x64.zip.sha256) | 完整解压，运行 `PageBridge.Windows.exe` |
 
-项目源码和第三方对应源码也随版本发布。[Release 页面](https://github.com/txp666/PageBridge/releases/tag/v0.7.8)
+项目源码和第三方对应源码也随版本发布。[Release 页面](https://github.com/txp666/PageBridge/releases/tag/v0.7.9)
 
-0.7.8 支持每批最多翻译 50 页并自动处理剩余未译页。macOS 和 Windows 均可调节 MinerU 并行解析、查看解析耗时和管理本地缓存。
+0.7.9 修复了 macOS 取消翻译后无法退出的问题，减少了在线翻译时重复出现的钥匙串提示，并支持直接导入打开时无需密码、仅限制编辑的 PDF。
 
 Mac 包为 ad-hoc 签名，**没有 Developer ID 签名或 Apple 公证**；Windows 安装器和程序 **没有 Authenticode 签名**。首次打开时系统可能提示风险，请核对下载来源和 SHA-256 后再确认。
 
@@ -82,7 +82,7 @@ Mac 界面截图，展示公开文献；来源与许可见[图片说明](docs/im
 
 | 平台 | 本机数据 | API Key | 更新 |
 |---|---|---|---|
-| Mac | `~/Library/Application Support/PageBridge/` | macOS 钥匙串 | Sparkle 检查并校验更新签名，由你确认安装 |
+| Mac | `~/Library/Application Support/PageBridge/` | Touch ID 与安全隔区，或 macOS 登录钥匙串 | Sparkle 检查并校验更新签名，由你确认安装 |
 | Windows | `%LOCALAPPDATA%\PageBridge` | Windows 凭据管理器 | 手动“检查更新”，校验签名与文件后由你启动安装向导 |
 
 PDF 解析、排版、导出、批注和助手片段提取都在本机完成。使用云端模型时，待翻译文本，或助手的问题、所选片段与近期对话，会发送给你选择的服务；OpenAlex 会收到检索词，所选全文来源会收到 DOI 或下载请求。应用不附带任何云服务额度。

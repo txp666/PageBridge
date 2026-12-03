@@ -2,6 +2,16 @@ import Foundation
 import CryptoKit
 import PDFKit
 
+extension PDFDocument {
+    func validateForImport() throws {
+        // Owner-password restrictions set isEncrypted even when the pages open without a password.
+        guard !isLocked else {
+            throw BridgeError.message("此 PDF 需要密码才能打开。请在「预览」中输入密码，导出无需打开密码的副本后再导入。")
+        }
+        guard pageCount > 0 else { throw BridgeError.message("该 PDF 没有可阅读的页面。") }
+    }
+}
+
 public struct AppPreferences: Codable {
     public var services: [ServiceConfiguration]
     public var activeServiceID: UUID?
@@ -39,8 +49,8 @@ public final class DocumentRepository {
         let values = try source.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
         guard values.isRegularFile == true else { throw BridgeError.message("请选择一个 PDF 文件。") }
         guard (values.fileSize ?? 0) > 0, (values.fileSize ?? 0) <= 500 * 1024 * 1024 else { throw BridgeError.message("文件为空或超过 500 MB。") }
-        guard let pdf = PDFDocument(url: source), pdf.pageCount > 0 else { throw BridgeError.message("无法读取 \(source.lastPathComponent)，文件可能已损坏。") }
-        guard !pdf.isLocked, !pdf.isEncrypted else { throw BridgeError.message("暂不支持加密 PDF。请先在预览中解密并保存副本。") }
+        guard let pdf = PDFDocument(url: source) else { throw BridgeError.message("无法读取 \(source.lastPathComponent)，文件可能已损坏。") }
+        try pdf.validateForImport()
         let id = UUID(), folder = root.appendingPathComponent("documents/\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         let input = folder.appendingPathComponent("input.pdf")

@@ -85,12 +85,12 @@ Windows 由 `desktop/pagebridge/literature.py` 和 `SciHubBrowserPanel` 实现�
 | | Mac | Windows |
 |---|---|---|
 | 用户数据 | `~/Library/Application Support/PageBridge/` | `%LOCALAPPDATA%\PageBridge` |
-| API Key | 支持 Touch ID 的 DeepSeek 配置使用安全隔区加密，其余配置使用 macOS 钥匙串 | Windows 凭据管理器 |
+| API Key | 启用 Touch ID 时使用安全隔区加密，否则使用 macOS 登录钥匙串 | Windows 凭据管理器 |
 | MinerU 运行环境 | `…/PageBridge/mineru/4.0.12/` | `%LOCALAPPDATA%\PageBridge\mineru\4.0.12\` |
 
 Mac 数据目录中：`documents.json`（文档记录）、`services.json`（不含密钥的服务配置）、`glossaries.json`（自建术语表）、`library.json`（分类）、`annotations/<文档 UUID>/original/<PDF 哈希>.json`、`assistant/<文档 UUID>.json`。每份文档有原始副本和各次翻译的输出目录（已提交的阅读稿在其中）。元数据都以原子方式写入 JSON。
 
-Mac 在当前进程中复用已授权读取的 API 密钥。支持 Touch ID 的 Mac 在 `credentials/` 保存用安全隔区密钥加密的 DeepSeek 凭据，首次解锁使用指纹。已有 DeepSeek 配置填入一次 API Key 即可登记到此存储。更换设备或更改已登记指纹后可重新登记密钥。
+Mac 按服务配置合并同时读取密钥的请求，并在当前进程复用已授权的结果。启用 Touch ID 时，首次使用旧配置会读取登录钥匙串，用安全隔区密钥加密 API Key 并原子写入 `credentials/`。写入成功后才尝试免交互清理旧项目。后续启动时按需验证指纹。加密凭据绑定到配置 ID、厂商和服务地址，并兼容已有的 DeepSeek 凭据。更换设备或更改已登记指纹后可重新登记密钥。
 
 测试日志和模型调试响应可能包含文档文字，不应公开。
 

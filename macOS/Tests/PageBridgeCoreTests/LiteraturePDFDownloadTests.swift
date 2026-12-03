@@ -85,15 +85,33 @@ final class LiteraturePDFDownloadTests: XCTestCase {
         }
     }
 
-    func testEncryptedPDFIsRejected() async throws {
-        let document = try XCTUnwrap(PDFDocument(data: pdfFixture()))
-        let encrypted = try XCTUnwrap(document.dataRepresentation(options: [
-            PDFDocumentWriteOption.ownerPasswordOption: "owner-test-only",
-            PDFDocumentWriteOption.userPasswordOption: "reader-test-only"
-        ]))
-        XCTAssertTrue(try XCTUnwrap(PDFDocument(data: encrypted)).isEncrypted)
+    func testOwnerPasswordOnlyPDFDownloadsAndImportsIntact() async throws {
+        let encrypted = try encryptedPDF(openPassword: "")
+        let pdf = try XCTUnwrap(PDFDocument(data: encrypted))
+        XCTAssertTrue(pdf.isEncrypted)
+        XCTAssertFalse(pdf.isLocked)
         let url = stub { $0.respond(body: encrypted, headers: ["Content-Type": "application/pdf"]) }
-        await expectFailure(url, containing: "已加密")
+        let downloaded = try await downloader().download(from: url, title: "Owner password only")
+        defer { downloaded.cleanup() }
+
+        let repository = try DocumentRepository(root: directory.appendingPathComponent("library"))
+        let record = try repository.importPDF(downloaded.url)
+        XCTAssertEqual(record.pageCount, 2)
+        XCTAssertEqual(try Data(contentsOf: record.originalURL), encrypted)
+    }
+
+    func testPDFRequiringAnOpenPasswordIsRejectedByDownloadAndImport() async throws {
+        let encrypted = try encryptedPDF(openPassword: "reader-test-only")
+        XCTAssertTrue(try XCTUnwrap(PDFDocument(data: encrypted)).isLocked)
+        let url = stub { $0.respond(body: encrypted, headers: ["Content-Type": "application/pdf"]) }
+        await expectFailure(url, containing: "需要密码才能打开")
+
+        let source = directory.appendingPathComponent("locked.pdf")
+        try encrypted.write(to: source)
+        let repository = try DocumentRepository(root: directory.appendingPathComponent("library"))
+        XCTAssertThrowsError(try repository.importPDF(source)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("需要密码才能打开"), error.localizedDescription)
+        }
     }
 
     func testCancellationStopsTheTaskAndRemovesPartialFile() async throws {
@@ -257,6 +275,14 @@ final class LiteraturePDFDownloadTests: XCTestCase {
 
     private func assertNoTemporaryFiles(file: StaticString = #filePath, line: UInt = #line) throws {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path), [], file: file, line: line)
+    }
+
+    private func encryptedPDF(openPassword: String) throws -> Data {
+        let document = try XCTUnwrap(PDFDocument(data: pdfFixture()))
+        return try XCTUnwrap(document.dataRepresentation(options: [
+            PDFDocumentWriteOption.ownerPasswordOption: "owner-test-only",
+            PDFDocumentWriteOption.userPasswordOption: openPassword
+        ]))
     }
 
     private func pdfFixture() throws -> Data {

@@ -10,7 +10,7 @@
 
 ## 数据与网络
 
-- API Key 保存在 macOS 钥匙串或 Windows 凭据管理器，普通配置文件不含 Key。
+- Mac 使用启用 Touch ID 的安全隔区密钥加密 API Key，其他 Mac 使用登录钥匙串。Windows 使用凭据管理器。普通配置文件不含 Key。
 - 文档、译文、批注和对话保存在本机用户数据目录。使用云端模型时，翻译或问答会向所选服务发送所需文本。
 - OpenAlex 搜索发送检索词，Sci-Hub 全文查询发送 DOI，下载 PDF 会连接对应来源；这些请求不使用翻译 API Key。
 - 应用内网站验证使用临时 WebKit（Mac）或 WebView2（Windows）会话，不导出网页凭据；匿名下载器不继承该会话的 Cookie。

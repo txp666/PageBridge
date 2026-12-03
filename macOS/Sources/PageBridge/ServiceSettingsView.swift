@@ -7,12 +7,10 @@ struct ServiceSettingsView: View {
     @State private var draft = ServiceConfiguration.preset(.ollama)
     @State private var baseline = ServiceConfiguration.preset(.ollama)
     @State private var apiKey = ""
-    @State private var baselineKey = ""
     @State private var showKey = false
     @State private var advanced = false
     @State private var initialized = false
     @State private var isNew = false
-    @State private var keyLoadFailed = false
     @State private var formError: String?
     @State private var notice: String?
     @State private var testResult: String?
@@ -33,19 +31,16 @@ struct ServiceSettingsView: View {
     @State private var discardPresented = false
     @State private var deletePresented = false
 
-    private var dirty: Bool { isNew || draft != baseline || apiKey != baselineKey }
-    private var usesTouchID: Bool { model.usesTouchID(for: draft) }
-    private var hasSavedProtectedKey: Bool {
-        usesTouchID && !isNew && draft.hasSameCredentialDestination(as: baseline) && model.hasProtectedKey(for: baseline)
+    private var dirty: Bool { isNew || draft != baseline || !apiKey.isEmpty }
+    private var canReuseSavedKey: Bool {
+        draft.kind == .openAI && !isNew && draft.hasSameCredentialDestination(as: baseline)
     }
+    private var useSavedKey: Bool { canReuseSavedKey && apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     private var canUseAPIKey: Bool {
-        draft.kind == .ollama || !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasSavedProtectedKey
+        draft.kind == .ollama || canReuseSavedKey || !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
     private var keyHint: String {
-        guard usesTouchID else { return "密钥由 macOS 钥匙串保存。" }
-        return hasSavedProtectedKey
-            ? "已用 Touch ID 保护。留空可保留已保存的密钥。"
-            : "请填写 DeepSeek API Key。保存后，每次打开 PageBridge 首次使用时会验证指纹。"
+        canReuseSavedKey ? "留空沿用此配置的密钥。输入新密钥可替换。" : "请填写此服务的 API Key。"
     }
 
     var body: some View {
@@ -87,7 +82,7 @@ struct ServiceSettingsView: View {
         }
         .onChange(of: apiKey) { _, value in
             invalidateTest(); invalidateModels(); if dirty { notice = nil }
-            if !value.isEmpty { keyLoadFailed = false; formError = nil }
+            if !value.isEmpty { formError = nil }
         }
         .onDisappear { testTask?.cancel(); modelsTask?.cancel() }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("PageBridge.RequestSettingsClose"))) { _ in
@@ -363,7 +358,7 @@ struct ServiceSettingsView: View {
                     ProgressView().controlSize(.small)
                     Button("取消") { invalidateTest() }
                 } else {
-                    Button("测试连接") { runTest() }.controlSize(.large).disabled(discovering || (usesTouchID && !canUseAPIKey))
+                    Button("测试连接") { runTest() }.controlSize(.large).disabled(discovering || !canUseAPIKey)
                 }
             }
             Text("测试内容：The document is ready. 不发送你的 PDF。在线 API 可能产生少量费用。")
@@ -406,7 +401,7 @@ struct ServiceSettingsView: View {
                 else if let notice {
                     Label(notice, systemImage: "checkmark.circle").foregroundStyle(.secondary)
                 } else {
-                    Label(dirty ? "有未保存的更改" : (usesTouchID ? "使用 Touch ID 保护 DeepSeek 密钥" : "密钥由 macOS 钥匙串保管"),
+                    Label(dirty ? "有未保存的更改" : "已保存服务配置",
                           systemImage: dirty ? "circle.fill" : "lock")
                         .foregroundStyle(.secondary)
                 }
@@ -423,7 +418,7 @@ struct ServiceSettingsView: View {
             .disabled(!dirty)
             Button(draft.id == model.activeServiceID ? "保存配置" : "保存并使用") { save() }
                 .buttonStyle(.borderedProminent)
-                .disabled(keyLoadFailed || discovering || testing || (usesTouchID && !canUseAPIKey))
+                .disabled(discovering || testing || !canUseAPIKey)
                 .keyboardShortcut("s", modifiers: .command)
         }
         .controlSize(.large)
@@ -450,14 +445,7 @@ struct ServiceSettingsView: View {
         showKey = false
         notice = nil
         formError = nil
-        keyLoadFailed = false
-        do { apiKey = model.usesTouchID(for: service) ? "" : try model.legacyKey(for: service.id) }
-        catch {
-            apiKey = ""
-            keyLoadFailed = true
-            formError = error.localizedDescription
-        }
-        baselineKey = apiKey
+        apiKey = ""
     }
 
     private func uniqueName(_ name: String, excluding id: UUID? = nil) -> String {
@@ -473,8 +461,8 @@ struct ServiceSettingsView: View {
         var service = ServiceConfiguration.preset(provider)
         service.name = uniqueName(service.name)
         draft = service; baseline = service
-        apiKey = ""; baselineKey = ""; isNew = true
-        keyLoadFailed = false; showKey = false; formError = nil; notice = nil
+        apiKey = ""; isNew = true
+        showKey = false; formError = nil; notice = nil
         advanced = false; manualModel = provider == .custom
     }
 
@@ -498,7 +486,7 @@ struct ServiceSettingsView: View {
         // Clear before changing the destination, so an old vendor key can never be sent
         // by a button press before SwiftUI delivers onChange callbacks.
         if !draft.hasSameCredentialDestination(as: updated) {
-            apiKey = ""; showKey = false; keyLoadFailed = false
+            apiKey = ""; showKey = false
             invalidateTest(); invalidateModels()
             notice = updated.kind == .openAI ? "服务已切换，请填写对应厂商的 API Key。" : nil
         }
@@ -512,12 +500,9 @@ struct ServiceSettingsView: View {
             if model.services.contains(where: { $0.id != clean.id && $0.name == clean.name }) {
                 formError = "配置名称已经存在，请使用不同名称。"; return
             }
-            let preserveKey = hasSavedProtectedKey && apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            let cleanKey = preserveKey ? nil : try ServiceConnectionTester.cleanAPIKey(apiKey, kind: clean.kind)
-            try model.saveService(clean, apiKey: clean.kind == .openAI ? cleanKey : "")
+            try model.saveService(clean, apiKey: useSavedKey ? nil : apiKey)
             draft = clean; baseline = clean
-            apiKey = clean.kind == .ollama || model.usesTouchID(for: clean) ? "" : (cleanKey ?? "")
-            baselineKey = apiKey; isNew = false
+            apiKey = ""; showKey = false; isNew = false
             notice = "已保存并设为当前服务。仅影响新任务。"
             formError = nil
         } catch { formError = error.localizedDescription }
@@ -541,7 +526,7 @@ struct ServiceSettingsView: View {
     private func fetchModels() {
         invalidateModels()
         let service = draft, key = apiKey, revision = UUID()
-        let unlockSavedKey = hasSavedProtectedKey && key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let unlockSavedKey = useSavedKey
         modelsRevision = revision; discovering = true
         modelsTask = Task { @MainActor in
             do {
@@ -574,7 +559,7 @@ struct ServiceSettingsView: View {
         invalidateTest()
         let service = draft
         let key = apiKey
-        let unlockSavedKey = hasSavedProtectedKey && key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let unlockSavedKey = useSavedKey
         let revision = UUID()
         testRevision = revision
         testing = true

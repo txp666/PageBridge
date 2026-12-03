@@ -410,10 +410,7 @@ private final class LiteraturePDFDownloadJob: NSObject, URLSessionDataDelegate, 
         guard tail.range(of: Data("%%EOF".utf8)) != nil, let pdf = PDFDocument(url: url) else {
             throw BridgeError.message("下载的 PDF 已损坏或不完整，未导入文档库。")
         }
-        guard !pdf.isLocked, !pdf.isEncrypted else {
-            throw BridgeError.message("该 PDF 已加密，请先在预览中解密并保存副本后导入。")
-        }
-        guard pdf.pageCount > 0 else { throw BridgeError.message("下载的 PDF 没有可阅读的页面。") }
+        try pdf.validateForImport()
         for index in 0..<pdf.pageCount {
             if isCancelled { throw CancellationError() }
             guard let page = pdf.page(at: index) else {
