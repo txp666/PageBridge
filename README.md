@@ -20,7 +20,7 @@
 
 项目源码和第三方对应源码也随版本发布。[Release 页面](https://github.com/txp666/PageBridge/releases/tag/v0.7.9)
 
-0.7.9 减少了 macOS 使用在线翻译时重复出现的钥匙串提示，所有在线服务都可用 Touch ID 解锁密钥。打开时无需密码、仅限制编辑的 PDF 也可直接导入。
+0.7.9 修复了 macOS 取消翻译后无法退出的问题，减少了在线翻译时重复出现的钥匙串提示，并支持直接导入打开时无需密码、仅限制编辑的 PDF。
 
 Mac 包为 ad-hoc 签名，**没有 Developer ID 签名或 Apple 公证**；Windows 安装器和程序 **没有 Authenticode 签名**。首次打开时系统可能提示风险，请核对下载来源和 SHA-256 后再确认。
 

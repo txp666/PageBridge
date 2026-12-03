@@ -1,16 +1,18 @@
 # 版本记录
 
-## 0.7.9 / build 27 — 减少钥匙串提示，修复 PDF 导入
+## 0.7.9 / build 27 — 修复翻译退出、钥匙串提示和 PDF 导入
 
 - macOS 打开翻译设置、修改模型或并发数时不再读取 API Key。使用同一服务连续翻译、测试连接或获取模型时，共用本次启动后首次读取密钥的授权。
 - Touch ID 可用时，首次使用在线翻译服务会自动迁移该配置已有的钥匙串密钥。使用登录钥匙串的 Mac 在升级后首次翻译时，系统可能再次要求授权。
 - 修复 macOS 导入本地 PDF 或下载文献时，误将仅限制编辑、打开无需密码的 PDF 当作已锁定文件的问题。
+- 修复 macOS 翻译时选择「取消翻译并退出」后，任务已取消但程序仍留在 Dock 中的问题。
 
 **English**
 
 - On macOS, opening translation settings or changing the model or concurrency no longer reads the API key. Translations, connection tests and model requests share one key authorization per service profile per app session.
 - When Touch ID is available, the first use of an online translation profile migrates its existing Keychain key to biometric protection. Macs using the login Keychain may ask for authorization again after an app update.
 - Import local PDFs and download papers on macOS when editing is restricted but opening the file requires no password.
+- Fix a hang on macOS where choosing to cancel a translation and quit left PageBridge running in the Dock after the job had stopped.
 
 ## 0.7.8 / build 26 — 长 PDF 分批翻译与缓存管理
 

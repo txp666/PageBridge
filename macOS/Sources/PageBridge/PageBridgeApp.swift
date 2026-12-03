@@ -62,7 +62,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.informativeText = "退出会取消当前翻译。已发送的在线 API 请求可能仍计费。"
         alert.addButton(withTitle: "取消翻译并退出"); alert.addButton(withTitle: "继续翻译")
         guard alert.runModal() == .alertFirstButtonReturn else { return .terminateCancel }
-        termination = model.$isTranslating.filter { !$0 }.prefix(1).receive(on: RunLoop.main).sink { _ in sender.reply(toApplicationShouldTerminate: true) }
+        // The job may have finished while the confirmation was on screen.
+        guard model.isTranslating else { return .terminateNow }
+        termination = replyWhenTranslationStops(model.$isTranslating) {
+            sender.reply(toApplicationShouldTerminate: true)
+        }
         model.cancelTranslation()
         return .terminateLater
     }
