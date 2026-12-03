@@ -74,6 +74,8 @@ python3 scripts/package-release.py
 
 `build-app.sh` 生成 `dist/PageBridge.app`：生成 ICNS，复制原生可执行文件、Sparkle framework、示例 PDF 和私有 Python，按 `scripts/bundle-profile.json` 复制引擎文件（`engineFiles`）并裁掉 pip、包内测试和开发资源，最后从内向外 ad-hoc 签名。修改包内任何文件后都要重新构建签名。
 
+本机反复构建时，可将 `PAGEBRIDGE_APP_SIGNING_IDENTITY` 设为同一个可用的代码签名身份，让登录钥匙串跨构建识别 PageBridge 主程序。首次切换签名时，macOS 可能需要重新授权。
+
 `verify-bundle.py` 检查版本与 `VERSION.json` 一致、许可证、更新源与公钥、Sparkle 签名、私有运行时与依赖版本、引擎文件、阅读模式集成文件和 uv、图标及示例清单；它不调用模型，也不安装 MinerU 环境。可用 `--app 路径 --output 报告.json` 检查解压后的应用。
 
 `package-release.py` 生成应用和项目源码归档（`--app-only`／`--source-only` 只生成其一），拒绝覆盖已有归档。源码归档包含工作区中已跟踪和新增的未忽略文件，排除 `.git`、虚拟环境、缓存、验证输出和构建产物。

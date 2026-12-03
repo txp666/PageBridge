@@ -50,9 +50,7 @@ final class AppModel: ObservableObject {
     @Published var activeServiceID: UUID?
     private var repository: DocumentRepository?
     private var runner: EngineRunner?
-    private var sessionAPIKeys: [UUID: String] = [:]
-    private var keyUnlocks: [UUID: Task<String, Error>] = [:]
-    private lazy var macHasTouchID = DeepSeekCredentialStore.hasTouchID
+    private var credentials: ServiceCredentials?
     private var activeAttempt: UUID?
     private var activeBatchNumber: Int?
     private var healthCheckRunning = false
@@ -74,6 +72,7 @@ final class AppModel: ObservableObject {
     init() {
         do {
             let repository = try DocumentRepository(); self.repository = repository
+            credentials = ServiceCredentials(root: repository.root)
             documents = try repository.loadDocuments().map { record in
                 var record = record
                 if record.status == .running || record.status == .cancelling {
@@ -223,9 +222,7 @@ final class AppModel: ObservableObject {
             } else {
                 guard let service else { throw BridgeError.message("请先配置翻译服务。") }
                 try service.validate()
-                if usesTouchID(for: service), sessionAPIKeys[service.id] == nil {
-                    statusMessage = "正在等待 Touch ID 授权…"
-                }
+                if service.kind == .openAI { statusMessage = "正在读取翻译服务的 API Key…" }
                 let apiKey = try await key(for: service)
                 if service.kind == .openAI && apiKey.isEmpty { throw BridgeError.message("请在翻译服务设置中填写 API Key。") }
                 engineService = EngineService(configuration: service, apiKey: apiKey)
@@ -657,102 +654,32 @@ final class AppModel: ObservableObject {
         try copy.save(root: repository.root)
         glossaries = copy
     }
-    func usesTouchID(for service: ServiceConfiguration) -> Bool {
-        guard service.kind == .openAI, service.provider == .deepSeek else { return false }
-        return hasProtectedKey(for: service) || macHasTouchID
-    }
-
-    func hasProtectedKey(for service: ServiceConfiguration) -> Bool {
-        guard let repository else { return false }
-        return DeepSeekCredentialStore(root: repository.root).contains(service.id)
-    }
-
-    func legacyKey(for id: UUID) throws -> String {
-        if let key = sessionAPIKeys[id] { return key }
-        let key = try KeychainStore.read(serviceID: id)
-        sessionAPIKeys[id] = key
-        return key ?? ""
-    }
-
     func key(for service: ServiceConfiguration) async throws -> String {
-        guard let saved = services.first(where: { $0.id == service.id }), saved.hasSameCredentialDestination(as: service) else {
-            throw BridgeError.message("服务地址已改变，请保存新的 API Key 后重试。")
-        }
-        guard service.kind == .openAI else { return "" }
-        let id = service.id
-        guard usesTouchID(for: saved) else { return try legacyKey(for: id) }
-        if let key = sessionAPIKeys[id] { return key }
-        if let unlock = keyUnlocks[id] { return try await unlock.value }
-        guard let repository else { throw BridgeError.message("文档库不可用，无法读取 API Key。") }
-        let store = DeepSeekCredentialStore(root: repository.root)
-        let unlock = Task { [self] in
-            let key = try await store.unlock(for: saved)
-            sessionAPIKeys[id] = key
-            return key
-        }
-        keyUnlocks[id] = unlock
-        defer { keyUnlocks[id] = nil }
-        return try await unlock.value
+        guard let credentials else { throw BridgeError.message("文档库不可用，无法读取 API Key。") }
+        return try await credentials.key(for: service, saved: services.first { $0.id == service.id })
     }
 
     func saveService(_ service: ServiceConfiguration, apiKey: String?) throws {
-        guard let repository else { throw BridgeError.message("本地存储不可用，无法保存服务。请先修复启动时报告的数据目录错误。") }
+        guard let repository, let credentials else { throw BridgeError.message("本地存储不可用，无法保存服务。请先修复启动时报告的数据目录错误。") }
         let value = service.normalized(); try value.validate()
         let id = value.id
-        guard keyUnlocks[id] == nil else { throw BridgeError.message("请完成正在进行的 Touch ID 授权后再保存配置。") }
-        let store = DeepSeekCredentialStore(root: repository.root)
-        let previousSealed = try store.encryptedKey(for: id)
-        let protected = usesTouchID(for: value)
-        if apiKey == nil {
-            guard protected, previousSealed != nil,
-                  services.first(where: { $0.id == id })?.hasSameCredentialDestination(as: value) == true else {
-                throw DeepSeekCredentialError.setupRequired
-            }
-        }
-        let changesSealed = protected ? apiKey != nil : previousSealed != nil
-        let sealed = try protected ? apiKey.flatMap { $0.isEmpty ? nil : try store.seal($0, for: value) } : nil
-        let previousLegacy: String?
-        if protected || apiKey == nil { previousLegacy = nil }
-        else if previousSealed == nil { previousLegacy = try legacyKey(for: id) }
-        else { previousLegacy = try KeychainStore.read(serviceID: id) ?? "" }
-        let changesLegacy = !protected && apiKey != nil && apiKey != previousLegacy
         var updated = services
         if let index = updated.firstIndex(where: { $0.id == id }) { updated[index] = value }
         else { updated.append(value) }
-        if changesLegacy, let apiKey { try KeychainStore.save(key: apiKey, serviceID: id) }
-        do {
-            if changesSealed { try store.replaceEncryptedKey(sealed, for: id) }
+        try credentials.save(value, replacing: services.first { $0.id == id }, apiKey: apiKey) {
             try repository.savePreferences(AppPreferences(services: updated, activeServiceID: id))
-        } catch {
-            if changesSealed { try? store.replaceEncryptedKey(previousSealed, for: id) }
-            if changesLegacy, let previousLegacy { try? KeychainStore.save(key: previousLegacy, serviceID: id) }
-            if changesSealed || changesLegacy { sessionAPIKeys[id] = nil }
-            throw error
         }
-        if let apiKey { sessionAPIKeys[id] = protected || apiKey.isEmpty ? nil : apiKey }
-        if changesSealed && protected { try? KeychainStore.delete(serviceID: id, allowAuthentication: false) }
         services = updated; activeServiceID = id
     }
     func deleteService(_ id: UUID) throws {
-        guard let repository else { throw BridgeError.message("本地存储不可用，无法删除服务。") }
+        guard let repository, let credentials else { throw BridgeError.message("本地存储不可用，无法删除服务。") }
         guard services.count > 1 else { throw BridgeError.message("至少保留一个翻译服务配置。") }
-        guard keyUnlocks[id] == nil else { throw BridgeError.message("请完成正在进行的 Touch ID 授权后再删除配置。") }
+        guard let service = services.first(where: { $0.id == id }) else { return }
         let updated = services.filter { $0.id != id }
         let active = activeServiceID == id ? updated.first?.id : activeServiceID
-        let store = DeepSeekCredentialStore(root: repository.root)
-        let protected = services.first(where: { $0.id == id }).map { usesTouchID(for: $0) } == true
-        let sealed = try store.encryptedKey(for: id)
-        let previousKey = protected ? "" : try legacyKey(for: id)
-        if protected { try store.replaceEncryptedKey(nil, for: id) }
-        else { try KeychainStore.delete(serviceID: id) }
-        sessionAPIKeys.removeValue(forKey: id)
-        do { try repository.savePreferences(AppPreferences(services: updated, activeServiceID: active)) }
-        catch {
-            if protected { try? store.replaceEncryptedKey(sealed, for: id) }
-            else if !previousKey.isEmpty { try? KeychainStore.save(key: previousKey, serviceID: id) }
-            throw error
+        try credentials.remove(for: service) {
+            try repository.savePreferences(AppPreferences(services: updated, activeServiceID: active))
         }
-        if protected { try? KeychainStore.delete(serviceID: id, allowAuthentication: false) }
         services = updated; activeServiceID = active
     }
     private func replaceRecord(_ record: DocumentRecord) throws {

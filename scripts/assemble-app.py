@@ -1,4 +1,4 @@
-"""Assemble a local, ad-hoc signed Mac app with a private Python runtime."""
+"""Assemble a signed Mac app with a private Python runtime."""
 from pathlib import Path
 import json
 import os
@@ -14,6 +14,8 @@ info = json.loads((ROOT / "engine/runtime-info.json").read_text())
 profile = json.loads((ROOT / "scripts/bundle-profile.json").read_text())
 release = json.loads((ROOT / "VERSION.json").read_text())
 updates = json.loads((ROOT / "update-config.json").read_text())
+# A stable local signing identity lets the login Keychain recognize the app across rebuilds.
+app_identity = os.environ.get("PAGEBRIDGE_APP_SIGNING_IDENTITY") or "-"
 stage = app.with_name("." + app.stem + "-staging.app")
 if stage.exists():
     shutil.rmtree(stage)
@@ -115,7 +117,7 @@ if not uv_source.is_file():
     uv_source = Path(resolved_uv)
 (engine / "tools").mkdir()
 shutil.copy2(uv_source, engine / "tools/uv")
-subprocess.run(["codesign", "--force", "--sign", "-", str(engine / "tools/uv")], check=True, capture_output=True)
+subprocess.run(["codesign", "--force", "--sign", app_identity, str(engine / "tools/uv")], check=True, capture_output=True)
 (engine / "runtime-info.json").write_text(json.dumps({"pythonVersion": info["pythonVersion"], "architecture": info["architecture"], "versions": info["versions"]}, indent=2))
 shutil.copy2(ROOT / "LICENSE", resources / "LICENSE")
 shutil.copy2(ROOT / "THIRD_PARTY_NOTICES.md", resources / "Third-Party-Notices.txt")
@@ -146,7 +148,7 @@ for directory, _, files in os.walk(runtime):
         with path.open("rb") as handle:
             magic = handle.read(4)
         if magic in mach_o_magic:
-            subprocess.run(["codesign", "--force", "--sign", "-", str(path)], check=True, capture_output=True)
+            subprocess.run(["codesign", "--force", "--sign", app_identity, str(path)], check=True, capture_output=True)
 # Sparkle's helpers are separate code objects. Sign from the inside out, without
 # --deep signing, preserving the downloader's own entitlement metadata.
 print("Signing Sparkle framework and update helpers…", flush=True)
@@ -156,12 +158,12 @@ for helper in (sparkle_version / "XPCServices/Installer.xpc",
                sparkle_version / "Autoupdate", sparkle_version / "Updater.app"):
     if not helper.exists():
         raise RuntimeError("Sparkle update helper is missing: " + helper.name)
-    command = ["codesign", "--force", "--sign", "-"]
+    command = ["codesign", "--force", "--sign", app_identity]
     if helper.name == "Downloader.xpc":
         command.append("--preserve-metadata=entitlements")
     subprocess.run(command + [str(helper)], check=True, capture_output=True)
-subprocess.run(["codesign", "--force", "--sign", "-", str(sparkle)], check=True, capture_output=True)
-subprocess.run(["codesign", "--force", "--sign", "-", str(stage)], check=True)
+subprocess.run(["codesign", "--force", "--sign", app_identity, str(sparkle)], check=True, capture_output=True)
+subprocess.run(["codesign", "--force", "--sign", app_identity, str(stage)], check=True)
 subprocess.run(["codesign", "--verify", "--deep", "--strict", str(stage)], check=True)
 if app.exists():
     shutil.rmtree(app)

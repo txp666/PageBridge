@@ -9,7 +9,7 @@ public enum ServiceKind: String, Codable, CaseIterable, Identifiable, Sendable {
 }
 
 /// Presets verified against official provider documentation on 2026-10-24.
-/// Provider identity is presentation metadata; secrets remain in Keychain by profile UUID.
+/// The provider and normalized endpoint identify a profile's credential destination.
 public enum ServiceProvider: String, Codable, CaseIterable, Identifiable, Sendable {
     case deepSeek, alibaba, siliconFlow, openAI, ollama, custom
 
