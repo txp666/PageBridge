@@ -52,7 +52,7 @@ class MineruInstallTests(unittest.IsolatedAsyncioTestCase):
         with (patch.object(reading, "runtime_directory", return_value=self.runtime),
               patch.object(reading, "runtime_environment", return_value=env or {}),
               patch.object(reading, "uv_executable", return_value="fixture-uv"),
-              patch.object(reading, "models_available", return_value=True),
+              patch.object(reading.mineru_models, "manifest", return_value={"directory": "models", "files": []}),
               patch.object(reading, "run_process", side_effect=process)):
             return await reading.ensure_runtime(Mock())
 

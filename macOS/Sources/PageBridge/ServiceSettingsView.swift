@@ -114,7 +114,7 @@ struct ServiceSettingsView: View {
                     .font(.system(size: 13)).foregroundStyle(.secondary)
             }
             Spacer()
-            Button("缓存…") { model.cacheSettingsPresented = true }
+            Button("组件与缓存…") { model.cacheSettingsPresented = true }
                 .disabled(model.libraryDataRoot == nil)
             Button { guarded { model.settingsPresented = false } } label: {
                 Label("返回文档", systemImage: "arrow.left")

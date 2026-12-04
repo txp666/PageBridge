@@ -290,6 +290,9 @@ public sealed class BackendClient : IDisposable
     }
 
     // One translation or export at a time; each runs in its own bridge process.
+    public Task<JsonObject> UpdateMinerUModelsAsync(Func<JsonObject, Task> onEvent, CancellationToken token) =>
+        RunJobAsync(new JsonObject { ["action"] = "update_mineru_models", ["dataRoot"] = DataRoot }, "更新 MinerU 模型", onEvent, token);
+
     private async Task<JsonObject> RunJobAsync(JsonObject request, string label, Func<JsonObject, Task> onEvent,
         CancellationToken cancellationToken)
     {

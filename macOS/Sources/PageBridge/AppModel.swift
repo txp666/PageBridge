@@ -13,6 +13,8 @@ final class AppModel: ObservableObject {
     @Published var settingsPresented = false
     @Published var cacheSettingsPresented = false
     @Published private(set) var isClearingCache = false
+    @Published private(set) var minerUUpdateRunner: EngineRunner?
+    @Published private(set) var minerUUpdateMessage = ""
     @Published private var parseTiming: (documentID: UUID, seconds: Double)?
     @Published var readingMode: ReadingMode = .original
     @Published var structuredReading: StructuredReadingDocument?
@@ -59,8 +61,7 @@ final class AppModel: ObservableObject {
     var selectedDocument: DocumentRecord? { documents.first { $0.id == selectedID } }
     var activeService: ServiceConfiguration? { services.first { $0.id == activeServiceID } }
     var libraryDataRoot: URL? { repository?.root }
-    /// The worker runs one job at a time: a translation or a reading export.
-    var isWorkerBusy: Bool { preparingTranslation || isTranslating || isExporting }
+    var isWorkerBusy: Bool { preparingTranslation || isTranslating || isExporting || minerUUpdateRunner != nil }
     var canCancelJob: Bool { (isTranslating || runner != nil) && !cancelRequested }
 
     func parseTimeLabel(for documentID: UUID?) -> String? {
@@ -466,6 +467,25 @@ final class AppModel: ObservableObject {
     func openOutputFolder() {
         guard let record = selectedDocument else { return }
         NSWorkspace.shared.activateFileViewerSelecting([record.readingURL ?? record.originalURL])
+    }
+
+    func updateMinerUModels() async throws -> String {
+        guard !isWorkerBusy, !isClearingCache else { throw BridgeError.message("请在当前任务结束后更新 MinerU 模型。") }
+        let process = EngineRunner(location: try EngineLocation.find())
+        minerUUpdateMessage = "正在检查已安装的模型…"
+        minerUUpdateRunner = process
+        defer { minerUUpdateRunner = nil }
+        do {
+            let result = try await process.run(WorkerRequest(action: "update_mineru_models")) { [weak self] event in
+                guard event.type == "stage", let message = event.message else { return }
+                Task { @MainActor in
+                    if self?.minerUUpdateRunner === process { self?.minerUUpdateMessage = message }
+                }
+            }
+            return result.message ?? "MinerU 模型已就绪。"
+        } catch BridgeError.cancelled {
+            throw BridgeError.message("已取消更新 MinerU 模型。")
+        }
     }
 
     func clearCache(_ category: CacheCategory) async throws -> CacheCleanup {

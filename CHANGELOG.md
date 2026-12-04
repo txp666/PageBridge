@@ -1,5 +1,15 @@
 # 版本记录
 
+## 0.7.10 / build 28 — 修复 MinerU 模型下载，支持按需更新
+
+- 修复 MinerU 官方更新表格模型后，首次翻译反复提示下载失败的问题。新安装从固定快照下载，已有的两版表格模型均可继续离线使用。（#32）
+- macOS 和 Windows 可在「翻译服务设置 → 组件与缓存 → MinerU 本地组件」点击「更新模型」。已有完整旧版模型时只需下载约 7.8 MB，下载中断后仍可使用原模型。
+
+**English**
+
+- Fix repeated download failures after MinerU replaced its table model. New installations download from pinned snapshots. Both verified versions of the table model work offline. (#32)
+- Update MinerU models from component settings on macOS and Windows. A complete installation with the older table model needs only a 7.8 MB download and remains usable if the update is interrupted.
+
 ## 0.7.9 / build 27 — 修复翻译退出、钥匙串提示和 PDF 导入
 
 - macOS 打开翻译设置、修改模型或并发数时不再读取 API Key。使用同一服务连续翻译、测试连接或获取模型时，共用本次启动后首次读取密钥的授权。

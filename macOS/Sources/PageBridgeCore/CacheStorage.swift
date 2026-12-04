@@ -118,7 +118,7 @@ public struct CacheStorage: Sendable {
                 locations[protectAttempt(attempt, saved: saved) ? .pendingReadings : .taskFiles, default: []].append(attempt)
             }
         }
-        let downloadNames: Set<String> = ["uv-cache", "ms-cache", "hf-cache"]
+        let downloadNames: Set<String> = ["uv-cache", "ms-cache", "hf-cache", "model-downloads"]
         for runtime in try minerURuntimes() {
             for item in try children(of: runtime) {
                 let category: CacheCategory = downloadNames.contains(item.lastPathComponent) ? .minerUDownloads : .minerU

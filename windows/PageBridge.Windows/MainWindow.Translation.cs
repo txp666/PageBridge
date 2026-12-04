@@ -11,7 +11,7 @@ public sealed partial class MainWindow
         bool Append = false, bool TranslateTables = true, bool AutomaticallyContinue = false, int? ParseWorkers = null);
     private readonly Button exportCancel = new() { Content = "取消导出", FontSize = 11, MinHeight = 0, Height = 24, Padding = new Thickness(8, 1, 8, 1), Visibility = Visibility.Collapsed };
     private CancellationTokenSource? exportCancellation;
-    private bool ReadingExportAvailable => selected is not null && HasReading && translationCancellation is null && !translationPreparing && exportCancellation is null;
+    private bool ReadingExportAvailable => selected is not null && HasReading && CacheCleanupAvailable;
 
     private async Task<TranslationChoice?> TranslationDialogAsync(string name, JsonNode? services, TranslationChoice? initial = null)
     {
