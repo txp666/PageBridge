@@ -11,7 +11,7 @@ from .core import AppError, _unredirected, sha256
 
 
 CLEARABLE = frozenset(("readingHistory", "taskFiles", "searchIndex", "pagePreviews", "minerUDownloads"))
-DOWNLOAD_CACHES = frozenset(("uv-cache", "ms-cache", "hf-cache"))
+DOWNLOAD_CACHES = frozenset(("uv-cache", "ms-cache", "hf-cache", "model-downloads"))
 
 
 def children(folder):

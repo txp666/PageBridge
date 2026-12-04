@@ -46,7 +46,8 @@ Start one worker process per request and write one UTF-8 JSON line to stdin. API
 |---|---|
 | `health` | Checks pinned versions and native imports; no service request |
 | `probe` | Sends a fixed English sentence and requires Chinese in the response; no user PDF is sent |
-| `prepare_reading` | Installs the MinerU runtime if needed; no service required |
+| `prepare_reading` | Prepares MinerU and accepts verified compatible model files |
+| `update_mineru_models` | Installs or updates only the files needed for this release’s preferred snapshot |
 | `translate` | Validates input and pages, parses and translates a reading draft and publishes a result directory atomically |
 | `export_reading` | Writes a translated or bilingual PDF from a committed reading draft; no service or network |
 | `reading_layout` | Measures missing line widths from the prepared backgrounds in an older reading draft |

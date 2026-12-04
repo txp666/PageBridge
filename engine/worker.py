@@ -252,7 +252,7 @@ def parse_request(raw):
         value = require_text(request, key, 128)
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", value):
             raise WorkerError(f"{key} 格式无效。")
-    if request.get("action") not in ("health", "probe", "translate", "prepare_reading", "export_reading", "reading_layout",
+    if request.get("action") not in ("health", "probe", "translate", "prepare_reading", "update_mineru_models", "export_reading", "reading_layout",
                                      "rebuild_reading", "suggest_terms"):
         raise WorkerError("不支持此操作。")
     if request["action"] in ("probe", "translate", "suggest_terms"):
@@ -443,9 +443,9 @@ async def run(request, events, control_input=None):
         events.emit("result", message="引擎依赖已就绪，首次翻译会准备 MinerU 本地识别组件。")
     elif request["action"] == "probe":
         await probe(request, events)
-    elif request["action"] == "prepare_reading":
+    elif request["action"] in ("prepare_reading", "update_mineru_models"):
         from structured_reading import prepare
-        await prepare(events)
+        await prepare(events, update_models=request["action"] == "update_mineru_models")
     elif request["action"] == "export_reading":
         from reading_export import export
         await export(request, events)
@@ -505,7 +505,7 @@ def main():
         asyncio.run(run(request, events, control_input))
         return 0
     except (asyncio.CancelledError, KeyboardInterrupt):
-        message = {"export_reading": "导出已取消。", "rebuild_reading": "重新排版已取消。"}.get(action, "翻译已取消。")
+        message = {"update_mineru_models": "已取消更新 MinerU 模型。", "export_reading": "导出已取消。", "rebuild_reading": "重新排版已取消。"}.get(action, "翻译已取消。")
         events.emit("error", stage="cancelled", message=message)
         return 130
     except BaseException as error:

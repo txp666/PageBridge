@@ -232,16 +232,6 @@ class ReadingUnitTests(unittest.TestCase):
         self.assertEqual(env["HF_HUB_OFFLINE"], "1")
         self.assertEqual(Path(env["UV_PYTHON_INSTALL_DIR"]), root / "python")
 
-    def test_model_integrity_detects_same_size_mutation(self):
-        with tempfile.TemporaryDirectory() as folder:
-            root = Path(folder)
-            path = root / "weights.bin"; path.write_bytes(b"known")
-            model = [{"path": "weights.bin", "bytes": 5, "sha256": hashlib.sha256(b"known").hexdigest()}]
-            with patch.object(reading, "model_files", return_value=model):
-                self.assertTrue(reading.models_available(root, verify=True))
-                path.write_bytes(b"other")
-                self.assertFalse(reading.models_available(root, verify=True))
-
     def test_background_sampling_uses_page_geometry_and_failure_is_optional(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "colored.pdf"
@@ -738,7 +728,7 @@ for line in sys.stdin:
         process = AsyncMock(return_value=0)
         with patch.object(reading, "runtime_directory", return_value=root), patch.object(reading, "runtime_ready", return_value=False), \
              patch.object(reading, "uv_executable", return_value="uv"), patch.object(reading, "run_process", process), \
-             patch.object(reading, "models_available", side_effect=[False, True]):
+             patch.object(reading.mineru_models, "manifest", return_value={"directory": "models", "files": []}):
             await reading.ensure_runtime(events)
         commands = [call.args[0] for call in process.call_args_list]
         self.assertIn("--managed-python", commands[0])
@@ -746,25 +736,6 @@ for line in sys.stdin:
         self.assertIn("https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple", commands[1])
         self.assertEqual(process.call_args_list[0].kwargs["env"]["UV_PYTHON_INSTALL_DIR"], str(root / "python"))
         self.assertTrue((root / "ready.json").is_file())
-
-    async def test_stalled_model_download_moves_to_next_source(self):
-        # A blocked source can hang forever without writing a byte (Hugging Face in mainland China).
-        root = self.root / "runtime"
-        weights = root / "home/models/weights.bin"
-        manifest = [{"path": "home/models/weights.bin", "bytes": 7, "sha256": hashlib.sha256(b"weights").hexdigest()}]
-        real = reading.run_process
-        sources = []
-        async def kit(command, **kwargs):
-            sources.append(command[-1])
-            script = ("import time; time.sleep(60)" if command[-1] == "modelscope" else
-                      f"import pathlib; p = pathlib.Path({str(weights)!r}); p.parent.mkdir(parents=True); p.write_bytes(b'weights')")
-            return await real([sys.executable, "-c", script], **kwargs)
-        with patch.object(reading, "MODEL_STALL_SECONDS", 1), patch.object(reading, "model_files", return_value=manifest), \
-             patch.object(reading, "run_process", kit):
-            await asyncio.wait_for(reading.download_models(root, reading.runtime_environment(root, offline=False), Events()), 20)
-            self.assertTrue(reading.models_available(root, verify=True))
-        self.assertEqual(sources, ["modelscope", "huggingface"])
-
 
 # Known Basic/ONNX OCR capability, without content-scoring heuristics.
 class ArabicOCRCapabilityTests(unittest.IsolatedAsyncioTestCase):

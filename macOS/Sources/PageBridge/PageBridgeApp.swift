@@ -34,7 +34,7 @@ struct PageBridgeApp: App {
             }
             CommandGroup(replacing: .appSettings) {
                 Button("翻译服务…") { model.settingsPresented = true }.keyboardShortcut(",")
-                Button("缓存…") { model.cacheSettingsPresented = true }.disabled(model.libraryDataRoot == nil)
+                Button("组件与缓存…") { model.cacheSettingsPresented = true }.disabled(model.libraryDataRoot == nil)
                 Button("术语表…") { model.glossaryManagerPresented = true }
             }
             CommandGroup(after: .textEditing) {
@@ -54,6 +54,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         // A local export loses nothing; stop it so its worker does not outlive the app.
         model?.cancelExport()
+        model?.minerUUpdateRunner?.cancel()
         guard let model, model.isTranslating else { return .terminateNow }
         // A translation may start after Sparkle's earlier idle check. In that
         // race, cancel the update termination rather than offer to cancel work.

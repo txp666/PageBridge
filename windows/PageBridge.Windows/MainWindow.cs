@@ -68,6 +68,7 @@ public sealed partial class MainWindow : Window
         AppWindow.Closing += async (_, e) =>
         {
             if (allowClose) return;
+            if (minerUUpdateCancellation is not null) { e.Cancel = true; minerUUpdateCancellation.Cancel(); status.Text = "正在取消 MinerU 模型更新…"; return; }
             if (updateInstallPreparing) { e.Cancel = true; status.Text = "正在校验更新包，请稍候。"; return; }
             if (translationCancellation is not null || translationPreparing) { e.Cancel = true; status.Text = "请先结束或取消翻译，任务结束后再关闭窗口。"; return; }
             if (exportCancellation is not null) { e.Cancel = true; status.Text = "请先等待导出完成或取消导出，再关闭窗口。"; return; }
@@ -315,7 +316,7 @@ public sealed partial class MainWindow : Window
             else status.Text = "已有翻译正在进行，请完成后再重试。";
             return;
         }
-        if (translationPreparing || selected is null) return;
+        if (translationPreparing || minerUUpdateCancellation is not null || selected is null) return;
         if (exportCancellation is not null) { status.Text = "正在导出 PDF，请完成或取消导出后再翻译。"; return; }
         if (Flag(selected, "trashed")) throw new InvalidOperationException("请先从回收站恢复文档。");
         translationPreparing = true;

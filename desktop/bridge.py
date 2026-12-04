@@ -61,7 +61,7 @@ LOCAL_ACTIONS = frozenset({"list", "recover", "import", "rename", "folders", "cr
                            "delete_folder", "move", "trash", "favorite", "reading", "export", "render", "page_info",
                            "reading_page", "assistant_history", "assistant_clear", "library_search",
                            "cache_usage", "cache_clear"}) | frozenset(GLOSSARY_ACTIONS) | DOCUMENT_GLOSSARY_ACTIONS | READING_ACTIONS | literature.LOCAL_ACTIONS | updates.ACTIONS
-STREAMING_ACTIONS = frozenset({"translate", "export_reading", "suggest_terms"})
+STREAMING_ACTIONS = frozenset({"translate", "export_reading", "suggest_terms", "update_mineru_models"})
 ENGINE_ROOT = Path(__file__).resolve().parent.parent / "engine"
 
 
@@ -283,6 +283,18 @@ def dispatch(request, root):
         return
     if action == "suggest_terms":
         suggest_terms(request, root)
+        return
+    if action == "update_mineru_models":
+        events = JobEvents()
+        envelope = dict(protocolVersion=1, jobId=events.job_id, attemptId=events.attempt_id, action=action)
+        task = start_task(envelope, events)
+        task.join()
+        if task.cancelled:
+            events.finish("error", stage="cancelled", message="已取消更新 MinerU 模型。")
+        elif task.error or not task.result:
+            events.finish("error", message=task.error or "MinerU 模型更新失败。")
+        else:
+            events.finish("result", message=task.result["message"])
         return
     if action in {"list_models", "probe"}:
         return network_request(request, root)

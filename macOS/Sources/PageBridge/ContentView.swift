@@ -145,7 +145,7 @@ struct ContentView: View {
                 }
             }
             .background(Color(nsColor: .separatorColor).opacity(0.2))
-            if model.isWorkerBusy { jobProgress }
+            if model.isWorkerBusy && model.minerUUpdateRunner == nil { jobProgress }
             else if !model.statusMessage.isEmpty {
                 HStack(spacing: 7) {
                     Image(systemName: "info.circle").foregroundStyle(.secondary)

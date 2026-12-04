@@ -13,13 +13,13 @@ struct CacheSettingsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
-                Text("缓存与存储").font(.title2.weight(.semibold))
+                Text("组件与缓存").font(.title2.weight(.semibold))
                 Spacer()
                 if let root = model.libraryDataRoot {
                     Button("打开存储目录") { NSWorkspace.shared.open(root) }
                 }
                 Button("刷新") { Task { await refresh() } }
-                    .disabled(loading || model.isClearingCache)
+                    .disabled(loading || model.isClearingCache || model.minerUUpdateRunner != nil)
             }
             if loading && usage.isEmpty {
                 ProgressView("正在统计本地文件…").frame(maxWidth: .infinity, minHeight: 230)
@@ -41,7 +41,16 @@ struct CacheSettingsView: View {
                                 .help("在 Finder 中显示\(category.title)")
                                 .accessibilityLabel("在 Finder 中显示\(category.title)")
                                 .disabled(item?.locations.isEmpty != false)
-                                if category.canClear {
+                                if category == .minerU {
+                                    Button(item == nil ? "安装模型" : "更新模型") {
+                                        Task {
+                                            do { notice = try await model.updateMinerUModels() }
+                                            catch { notice = error.localizedDescription }
+                                            await refresh()
+                                        }
+                                    }
+                                    .disabled(loading || !model.engineReady || model.isWorkerBusy || model.isClearingCache)
+                                } else if category.canClear {
                                     Button(category.action) { confirmation = category }
                                         .disabled(loading || model.isWorkerBusy || model.isClearingCache || item?.locations.isEmpty != false)
                                 }
@@ -52,7 +61,11 @@ struct CacheSettingsView: View {
             }
             Divider()
             HStack {
-                if model.isClearingCache {
+                if let update = model.minerUUpdateRunner {
+                    ProgressView().controlSize(.small)
+                    Text(model.minerUUpdateMessage).foregroundStyle(.secondary)
+                    Button("取消更新") { update.cancel() }
+                } else if model.isClearingCache {
                     ProgressView().controlSize(.small)
                     Text("正在清理…")
                 } else if let notice {
@@ -62,12 +75,12 @@ struct CacheSettingsView: View {
                 }
                 Spacer()
                 Button("完成") { dismiss() }.keyboardShortcut(.defaultAction)
-                    .disabled(model.isClearingCache)
+                    .disabled(model.isClearingCache || model.minerUUpdateRunner != nil)
             }
         }
         .padding(22).frame(width: 640)
         .task { await refresh() }
-        .interactiveDismissDisabled(model.isClearingCache)
+        .interactiveDismissDisabled(model.isClearingCache || model.minerUUpdateRunner != nil)
         .alert(item: $confirmation) { category in
             let title = category == .readingHistory ? "将历史阅读稿移到废纸篓？" : "清理\(category.title)？"
             return Alert(title: Text(title),
@@ -120,7 +133,7 @@ private extension CacheCategory {
         case .taskFiles: "解析和排版过程中写入的临时文件。"
         case .pendingReadings: "已生成、尚待保存到文档库的译稿所在目录。"
         case .searchIndex: "用于加快下次搜索的原文提取结果。"
-        case .minerU: "本机共用的识别模型和 Python 运行环境。"
+        case .minerU: "首次安装需约 4 GB 空间。更新只下载有变化的模型文件。"
         case .minerUDownloads: "安装组件时缓存的依赖包和模型副本。"
         }
     }

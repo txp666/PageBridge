@@ -21,6 +21,8 @@ import time
 import unicodedata
 
 import glossary
+import mineru_models
+from mineru_models import sha256
 from languages import translation_direction
 from reading_assets import background_path, read_background, valid_background_digest, write_background
 from reading_tables import passage_groups, table_cells
@@ -32,7 +34,6 @@ PARSE_TIMEOUT = 300
 PARSE_THREADS = 4
 AUTO_PARSE_WORKERS = 3
 MAX_PARSE_WORKERS = 8
-MODEL_STALL_SECONDS = 120
 MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
 MAX_TRANSLATION_PAGES = 50
 DEPENDENCY_INDEXES = (
@@ -48,15 +49,6 @@ class ReadingError(Exception):
 
 class IncompleteTranslation(ValueError):
     """The model returned an empty, truncated or marker-incomplete passage."""
-
-
-class DownloadStalled(Exception):
-    """No model bytes arrived within MODEL_STALL_SECONDS."""
-
-
-def sha256(path):
-    with Path(path).open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def runtime_directory(*, working_directory=None):
@@ -127,23 +119,13 @@ def uv_executable():
     raise ReadingError("缺少 MinerU 安装工具，请重新安装 PageBridge。")
 
 
-async def run_process(command, *, env, timeout, monitor=None, log=None):
-    """Keep parser/install output off the protocol and reap on cancellation.
-
-    monitor, when given, runs every few seconds; an exception it raises stops the process.
-    log, an open binary file, receives setup output; parser output is never logged.
-    """
+async def run_process(command, *, env, timeout, log=None):
+    """Keep parser/install output off the protocol and reap on cancellation."""
     process = await asyncio.create_subprocess_exec(
         *map(str, command), env=env, stdin=asyncio.subprocess.DEVNULL,
         stdout=log or asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.STDOUT if log else asyncio.subprocess.DEVNULL)
     try:
-        async with asyncio.timeout(timeout):
-            while True:
-                try:
-                    return await asyncio.wait_for(process.wait(), 3)
-                except TimeoutError:
-                    if monitor:
-                        monitor()
+        return await asyncio.wait_for(process.wait(), timeout)
     finally:
         await stop_process(process)
 
@@ -212,80 +194,20 @@ async def installation_lock(root, *, wait=True):
         stream.close()
 
 
-def model_files():
-    return json.loads((ENGINE / "mineru-models.json").read_text(encoding="utf-8"))
-
-
-def models_available(root, *, verify=False):
-    for item in model_files():
-        path = root / item["path"]
-        if not path.is_file() or path.stat().st_size != item["bytes"]:
-            return False
-        if verify and sha256(path) != item["sha256"]:
-            return False
-    return True
-
-
 def runtime_ready(root):
     try:
         info = json.loads((root / "ready.json").read_text(encoding="utf-8"))
         return (isinstance(info, dict) and info.get("mineruVersion") == VERSION and
                 info.get("requirementsSHA256") == sha256(ENGINE / "mineru-requirements.txt") and
                 info.get("modelsManifestSHA256") == sha256(ENGINE / "mineru-models.json") and
-                runtime_python(root).is_file() and models_available(root))
+                runtime_python(root).is_file() and
+                info.get("modelFiles") == mineru_models.file_stamps(root, mineru_models.manifest()))
     except (OSError, ValueError, TypeError):
         return False
 
 
 def write_json(path, data):
     path.write_text(json.dumps(data, ensure_ascii=False, allow_nan=False, indent=2) + "\n", encoding="utf-8")
-
-
-def folder_bytes(*folders):
-    total = 0
-    for folder in folders:
-        for parent, _, names in os.walk(folder):
-            for name in names:
-                try:
-                    total += os.stat(os.path.join(parent, name)).st_size
-                except OSError:
-                    pass
-    return total
-
-
-async def download_models(root, env, events, log=None):
-    """ModelScope first (fast from mainland China), then Hugging Face; both serve the manifest's files.
-
-    Hugging Face requests carry no timeout and hang where it is blocked, so a
-    download that writes nothing for MODEL_STALL_SECONDS moves on to the next source.
-    """
-    executable = runtime_python(root).parent / ("mineru-kit.exe" if sys.platform == "win32" else "mineru-kit")
-    folders = (root / "home" / "models", root / "hf-cache", root / "ms-cache")
-    total = sum(item["bytes"] for item in model_files())
-    shown = 0
-    for source in ("modelscope", "huggingface"):
-        seen, changed = folder_bytes(*folders), time.monotonic()
-
-        def monitor():
-            nonlocal seen, changed, shown
-            size = folder_bytes(*folders)
-            if size != seen:
-                seen, changed = size, time.monotonic()
-                # Merging ModelScope parts briefly counts a file twice.
-                shown = max(shown, min(size, total))
-                events.emit("stage", stage="prepare",
-                            message=f"正在下载 MinerU 模型：{shown / 2**20:.0f} / {total / 2**20:.0f} MB")
-            elif time.monotonic() - changed > MODEL_STALL_SECONDS:
-                raise DownloadStalled
-
-        try:
-            code = await run_process([executable, "models", "download", "--tier", "basic", "--small-backend", "onnx",
-                                      "--source", source], env=env, timeout=3 * 3600, monitor=monitor, log=log)
-        except DownloadStalled:
-            continue
-        if code == 0 and await asyncio.to_thread(models_available, root, verify=True):
-            return
-    raise ReadingError("MinerU 模型未能从 Hugging Face 或 ModelScope 完整下载，请检查网络或代理后重试。")
 
 
 def dependency_install_failure(output):
@@ -348,14 +270,14 @@ async def install_dependencies(uv, python, env, events, log):
     raise ReadingError(message + " 详细信息见组件目录中的 setup.log。")
 
 
-async def ensure_runtime(events):
+async def ensure_runtime(events, *, update_models=False):
     root = runtime_directory()
-    if runtime_ready(root):
+    if not update_models and runtime_ready(root):
         return root
-    events.emit("stage", stage="prepare", message="首次下载本地识别组件，请预留约 4 GB 磁盘空间。")
+    events.emit("stage", stage="prepare", message="正在检查本地 MinerU 组件。")
     try:
         async with installation_lock(root):
-            if runtime_ready(root):
+            if not update_models and runtime_ready(root):
                 return root
             env = runtime_environment(root, offline=False)
             python = runtime_python(root)
@@ -365,7 +287,7 @@ async def ensure_runtime(events):
                     [python, ENGINE / "mineru_bridge.py", "--check"], env=env, timeout=90, log=log) == 0
                 if not valid:
                     uv = uv_executable()
-                    events.emit("stage", stage="prepare", message="正在安装独立的 MinerU 运行环境。")
+                    events.emit("stage", stage="prepare", message="正在安装独立的 MinerU 运行环境，请预留约 4 GB 磁盘空间。")
                     if not python.exists():
                         interpreter = await asyncio.to_thread(install_python, root)
                         code = await run_process([uv, "venv", *interpreter, root / ".venv"],
@@ -373,9 +295,8 @@ async def ensure_runtime(events):
                         if code:
                             raise ReadingError("无法创建 MinerU 运行环境，请检查磁盘空间后重试。")
                     await install_dependencies(uv, python, env, events, log)
-                if not await asyncio.to_thread(models_available, root, verify=True):
-                    events.emit("stage", stage="prepare", message="正在下载官方 MinerU Basic 模型。")
-                    await download_models(root, env, events, log)
+                spec = mineru_models.manifest()
+                await mineru_models.prepare_models(root, spec, events, log, update=update_models)
                 code = await run_process([python, ENGINE / "mineru_bridge.py", "--check"], env=env, timeout=90, log=log)
                 if code:
                     raise ReadingError("MinerU 运行环境不可用，请重试准备解析器。")
@@ -383,8 +304,11 @@ async def ensure_runtime(events):
             temp = ready.with_suffix(".tmp")
             write_json(temp, {"mineruVersion": VERSION, "requirementsSHA256": sha256(ENGINE / "mineru-requirements.txt"),
                               "modelsManifestSHA256": sha256(ENGINE / "mineru-models.json"),
+                              "modelFiles": mineru_models.file_stamps(root, spec),
                               "preparedAt": datetime.now(timezone.utc).isoformat()})
             temp.replace(ready)
+    except mineru_models.ModelDownloadError as error:
+        raise ReadingError(str(error)) from None
     except TimeoutError:
         raise ReadingError("MinerU 准备超时，已保留下载进度，请重试。") from None
     except OSError:
@@ -392,9 +316,10 @@ async def ensure_runtime(events):
     return root
 
 
-async def prepare(events):
-    await ensure_runtime(events)
-    events.emit("result", artifactType=ARTIFACT_TYPE, message="MinerU 本地解析器已准备完成。")
+async def prepare(events, *, update_models=False):
+    await ensure_runtime(events, update_models=update_models)
+    message = f"MinerU {VERSION} 已就绪，模型已是本版 PageBridge 推荐的版本。" if update_models else "MinerU 本地解析器已准备完成。"
+    events.emit("result", artifactType=ARTIFACT_TYPE, message=message)
 
 
 class TableText(HTMLParser):

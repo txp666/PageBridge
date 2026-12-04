@@ -106,7 +106,7 @@ internal sealed class ServiceSettingsView : Grid, IDisposable
         backContent.Children.Add(ReaderIcons.Make("left", 12)); backContent.Children.Add(Copy("返回文档", 12)); back.Content = backContent;
         AutomationProperties.SetName(back, "返回文档");
         back.Click += async (_, _) => { if (await RequestCloseAsync()) onClose(); };
-        var cache = SmallButton("缓存…"); cache.VerticalAlignment = VerticalAlignment.Center;
+        var cache = SmallButton("组件与缓存…"); cache.VerticalAlignment = VerticalAlignment.Center;
         cache.Click += async (_, _) => await showCacheSettings();
         var headerActions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { cache, back } };
         Grid.SetColumn(headerActions, 1); header.Children.Add(headerActions);

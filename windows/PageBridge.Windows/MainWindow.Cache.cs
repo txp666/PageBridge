@@ -15,11 +15,12 @@ public sealed partial class MainWindow
         ("pendingReadings", "未提交的阅读稿", "已生成、尚待保存到文档库的译稿所在目录。", null),
         ("searchIndex", "全文搜索缓存", "用于加快下次搜索的原文提取结果。", "清理"),
         ("pagePreviews", "页面预览缓存", "阅读时生成的页面和缩略图。", "清理"),
-        ("minerU", "MinerU 本地组件", "本机共用的识别模型和 Python 运行环境。", null),
+        ("minerU", "MinerU 本地组件", "首次安装需约 4 GB 空间。更新只下载有变化的模型文件。", null),
         ("minerUDownloads", "MinerU 下载缓存", "安装组件时缓存的依赖包和模型副本。", "清理")
     ];
 
-    private bool CacheCleanupAvailable => translationCancellation is null && !translationPreparing && exportCancellation is null;
+    private CancellationTokenSource? minerUUpdateCancellation;
+    private bool CacheCleanupAvailable => translationCancellation is null && !translationPreparing && exportCancellation is null && minerUUpdateCancellation is null;
 
     private async Task ShowCacheSettingsAsync()
     {
@@ -32,7 +33,7 @@ public sealed partial class MainWindow
             var notice = new TextBlock { TextWrapping = TextWrapping.Wrap, FontSize = 12 };
             var dialog = new ContentDialog
             {
-                XamlRoot = root.XamlRoot, Title = "缓存与存储",
+                XamlRoot = root.XamlRoot, Title = "组件与缓存",
                 PrimaryButtonText = "刷新", CloseButtonText = "完成",
                 Content = new ScrollViewer { Content = panel, VerticalScrollBarVisibility = ScrollBarVisibility.Auto }
             };
@@ -61,7 +62,13 @@ public sealed partial class MainWindow
                 Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(reveal, $"查看{item.Title}");
                 reveal.Click += async (_, _) => await OpenLocation(path);
                 controls.Children.Add(reveal);
-                if (item.Action is { } action)
+                if (item.Key == "minerU")
+                {
+                    var update = new Button { Content = size is null ? "安装模型" : "更新模型", IsEnabled = CacheCleanupAvailable };
+                    update.Click += (_, _) => { requested = item.Key; dialog.Hide(); };
+                    controls.Children.Add(update);
+                }
+                else if (item.Action is { } action)
                 {
                     var clear = new Button { Content = action, IsEnabled = path != "" && CacheCleanupAvailable };
                     Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(clear, $"{action}{item.Title}");
@@ -83,6 +90,11 @@ public sealed partial class MainWindow
             {
                 if (result == ContentDialogResult.Primary) continue;
                 return;
+            }
+            if (requested == "minerU")
+            {
+                if (CacheCleanupAvailable) summary = await ShowMinerUUpdateAsync();
+                continue;
             }
             var chosen = CacheRows.First(item => item.Key == requested);
             bool history = chosen.Key == "readingHistory";
@@ -111,6 +123,44 @@ public sealed partial class MainWindow
                 catch (Exception error) { notice.Text = error.Message; }
             }
         }
+    }
+
+    private async Task<string> ShowMinerUUpdateAsync()
+    {
+        using var cancellation = new CancellationTokenSource();
+        minerUUpdateCancellation = cancellation;
+        var message = new TextBlock { Text = "正在检查已安装的模型…", TextWrapping = TextWrapping.Wrap };
+        var dialog = new ContentDialog
+        {
+            XamlRoot = root.XamlRoot, Title = "更新 MinerU 模型", CloseButtonText = "取消更新",
+            Content = new StackPanel { Spacing = 12, Children = { new ProgressBar { IsIndeterminate = true }, message } }
+        };
+        string summary = "";
+        bool finished = false;
+        dialog.Closing += (_, args) =>
+        {
+            if (finished) return;
+            args.Cancel = true;
+            cancellation.Cancel();
+            message.Text = "正在取消更新…";
+        };
+        dialog.Opened += async (_, _) =>
+        {
+            try
+            {
+                var result = await backend.UpdateMinerUModelsAsync(evt => DispatchJobProgressAsync(() =>
+                {
+                    if (!cancellation.IsCancellationRequested && Text(evt, "message") is { Length: > 0 } note) message.Text = note;
+                }), cancellation.Token);
+                summary = Text(result, "message");
+            }
+            catch (OperationCanceledException) { summary = "已取消更新 MinerU 模型。"; }
+            catch (Exception error) { summary = error.Message; }
+            finally { finished = true; if (!windowClosed) dialog.Hide(); }
+        };
+        try { await ShowDialogAsync(dialog); }
+        finally { minerUUpdateCancellation = null; }
+        return summary;
     }
 
     private static string CacheSize(long bytes) => bytes switch
