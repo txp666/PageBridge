@@ -305,14 +305,25 @@ public sealed partial class MainWindow
     {
         if (settingsOverlay is not null || settingsOpening) return;
         settingsOpening = true;
+        ServiceSettingsView? overlay = null;
         try
         {
-            settingsOverlay = await ServiceSettingsView.CreateAsync(root.XamlRoot, backend,
-                () => { if (settingsOverlay is not null) root.Children.Remove(settingsOverlay); settingsOverlay = null; UpdateDocumentState(); },
+            overlay = new ServiceSettingsView(root.XamlRoot, backend,
+                () =>
+                {
+                    if (overlay is null || !ReferenceEquals(settingsOverlay, overlay)) return;
+                    root.Children.Remove(overlay);
+                    settingsOverlay = null;
+                    UpdateDocumentState();
+                },
                 () => Attempt(ShowUpdatesAsync), () => Attempt(ShowCacheSettingsAsync));
-            Grid.SetColumn(settingsOverlay, 1); root.Children.Add(settingsOverlay); UpdateDocumentState();
+            settingsOverlay = overlay;
+            Grid.SetColumn(overlay, 1);
+            root.Children.Add(overlay);
+            UpdateDocumentState();
         }
         finally { settingsOpening = false; }
+        await overlay.InitializeAsync();
     }
     private async Task<bool> CloseSettingsAsync()
     {

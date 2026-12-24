@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import subprocess
 import sys
 import tempfile
@@ -102,9 +103,63 @@ class BridgeTests(unittest.TestCase):
         foreign["dataRoot"] = str(self.root / "other")
         self.assertFalse(self.send(foreign)["ok"])
         self.assertFalse((self.root / "other").exists())
-        for action in ("probe", "save_profile", "profiles", "translate", "serve"):
+        for action in ("probe", "list_models", "assistant_ask", "literature_search", "literature_open",
+                       "translate", "export_reading", "suggest_terms", "update_mineru_models", "serve"):
             self.assertFalse(self.send(self.envelope(action, apiKey="fixture-private-key"))["ok"])
         self.assertEqual(self.send(self.envelope("list"))["result"], [])
+
+    def test_local_session_handles_service_profiles_and_cache_without_secret_echo(self):
+        pid = self.start()
+        preset = self.send(self.envelope("new_profile", provider="custom"))["result"]
+        self.assertEqual(preset["provider"], "custom")
+        self.assertFalse(self.send(self.envelope("save_profile", apiKey="fixture-private-key"))["ok"])
+        self.assertEqual(self.send(self.envelope("profiles"))["result"]["profiles"], [])
+        usage = self.send(self.envelope("cache_usage"))["result"]
+        self.assertIsInstance(usage, dict)
+        self.assertEqual(self.send(self.envelope("cache_clear", category="pagePreviews"))["result"],
+                         {"removed": 0, "failed": 0})
+        if os.name != "nt" or os.environ.get("PAGEBRIDGE_TEST_WINDOWS_CREDENTIALS") == "1":
+            preset["model"] = "fixture-model"
+            saved = self.send(self.envelope("save_profile", profile=preset, apiKey="fixture-private-key"))
+            self.assertTrue(saved["ok"])
+            self.assertNotIn("apiKey", saved["result"])
+            self.assertTrue(self.send(self.envelope("set_active", service_id=preset["id"]))["ok"])
+            listed = self.send(self.envelope("profiles"))["result"]
+            self.assertEqual(listed["active_id"], preset["id"])
+            self.assertEqual([item["id"] for item in listed["profiles"]], [preset["id"]])
+            self.assertTrue(self.send(self.envelope("delete_profile", service_id=preset["id"]))["ok"])
+            self.assertEqual(self.send(self.envelope("profiles"))["result"]["profiles"], [])
+        self.assertEqual(self.process.pid, pid)
+        self.assertIsNone(self.process.poll())
+
+    def test_cache_usage_releases_library_lock_before_scanning_storage(self):
+        locked = []
+
+        @contextmanager
+        def lock(_):
+            locked.append(True)
+            try:
+                yield
+            finally:
+                locked.pop()
+
+        def usage_for(root, documents):
+            self.assertEqual(locked, [])
+            self.assertEqual(root, self.data)
+            self.assertEqual(documents, [])
+            return {"pagePreviews": {"bytes": 0, "count": 0, "location": str(self.data / "preview-cache")}}
+
+        with patch.object(bridge, "library_lock", lock), patch.object(bridge.cache_storage, "usage_for", usage_for):
+            result = bridge.dispatch(dict(action="cache_usage"), self.data)
+        self.assertIn("pagePreviews", result)
+
+    def test_windows_client_local_actions_match_bridge(self):
+        client_path = Path(__file__).resolve().parents[2] / "windows/PageBridge.Windows/BackendClient.cs"
+        source = client_path.read_text(encoding="utf-8")
+        match = re.search(r"LocalActions\s*=\s*new\(StringComparer\.Ordinal\)\s*\{([^}]*)\}", source, re.S)
+        self.assertIsNotNone(match)
+        client_actions = set(re.findall(r'"([^"]+)"', match.group(1)))
+        self.assertEqual(client_actions, bridge.LOCAL_ACTIONS)
 
     def test_invalid_or_overlong_frame_ends_session_before_following_write(self):
         for invalid in (b'{"bad":"\xff"}\n', b"x" * 65537 + b"\n", b'[]\n'):

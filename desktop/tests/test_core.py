@@ -94,6 +94,116 @@ class CoreTests(unittest.TestCase):
         self.assertTrue(model.is_file())
         self.assertFalse(download.exists())
 
+    def test_mineru_venv_usage_is_counted_cached_when_ready_and_invalidated(self):
+        cache_storage._RUNTIME_BYTES_CACHE.clear()
+        self.addCleanup(cache_storage._RUNTIME_BYTES_CACHE.clear)
+        runtime = (self.root / "shared" / "mineru" / "4.0.12").resolve()
+        venv_file = runtime / ".venv" / "Lib" / "site-packages" / "pkg.py"
+        base_file = runtime / "base-python-3.12.12" / "python.exe"
+        model = runtime / "home" / "model.onnx"
+        download = runtime / "uv-cache" / "pkg.whl"
+        for fixture, payload in ((venv_file, b"a" * 11), (base_file, b"b" * 13), (model, b"c" * 7), (download, b"d" * 5)):
+            fixture.parent.mkdir(parents=True, exist_ok=True)
+            fixture.write_bytes(payload)
+        try:
+            (runtime / ".venv" / "linked-model.onnx").symlink_to(model)
+        except OSError:
+            pass
+
+        real_scandir = os.scandir
+        venv_prefix = str(runtime / ".venv")
+        venv_scans = 0
+
+        def counting_scandir(path):
+            nonlocal venv_scans
+            if str(path) == venv_prefix or str(path).startswith(venv_prefix + os.sep):
+                venv_scans += 1
+            return real_scandir(path)
+
+        with patch.dict(os.environ, {"PAGEBRIDGE_MINERU_RUNTIME": ""}), \
+                patch.object(cache_storage, "runtime_directory", return_value=runtime), \
+                patch.object(cache_storage.os, "scandir", side_effect=counting_scandir):
+            first = cache_storage.usage(self.store)
+            self.assertEqual(first["minerU"]["bytes"], 31)
+            self.assertEqual(first["minerUDownloads"]["bytes"], 5)
+            self.assertGreater(venv_scans, 0)
+
+            venv_scans = 0
+            second = cache_storage.usage(self.store)
+            self.assertEqual(second["minerU"]["bytes"], 31)
+            self.assertGreater(venv_scans, 0)
+
+            ready = runtime / "ready.json"
+            setup_log = runtime / "setup.log"
+            ready.write_bytes(b'{"ready":true}')
+            setup_log.write_bytes(b"ok")
+            expected = 31 + len(ready.read_bytes()) + len(setup_log.read_bytes())
+
+            venv_scans = 0
+            warm = cache_storage.usage(self.store)
+            self.assertEqual(warm["minerU"]["bytes"], expected)
+            self.assertGreater(venv_scans, 0)
+
+            venv_scans = 0
+            cached = cache_storage.usage(self.store)
+            self.assertEqual(cached["minerU"]["bytes"], expected)
+            self.assertEqual(venv_scans, 0)
+
+            extra = runtime / ".venv" / "Lib" / "site-packages" / "extra.py"
+            extra.write_bytes(b"e" * 19)
+            setup_log.write_bytes(b"updated log")
+            expected_after = 31 + 19 + len(ready.read_bytes()) + len(setup_log.read_bytes())
+
+            venv_scans = 0
+            refreshed = cache_storage.usage(self.store)
+            self.assertEqual(refreshed["minerU"]["bytes"], expected_after)
+            self.assertGreater(venv_scans, 0)
+
+    def test_tree_bytes_skips_junction_entries(self):
+        folder = self.root / "junction-test"
+        folder.mkdir()
+
+        class FakeEntry:
+            def __init__(self, path, *, junction=False, file_size=0):
+                self.path = str(path)
+                self._junction = junction
+                self._file_size = file_size
+
+            def is_symlink(self):
+                return False
+
+            def is_junction(self):
+                return self._junction
+
+            def is_dir(self, *, follow_symlinks=True):
+                return self._junction
+
+            def is_file(self, *, follow_symlinks=True):
+                return not self._junction
+
+            def stat(self, *, follow_symlinks=True):
+                return type("Stat", (), {"st_size": self._file_size})()
+
+        class FakeScan:
+            def __init__(self, items):
+                self._items = items
+
+            def __enter__(self):
+                return iter(self._items)
+
+            def __exit__(self, *args):
+                return False
+
+        scanned = []
+
+        def fake_scandir(path):
+            scanned.append(path)
+            return FakeScan([FakeEntry(folder / "link", junction=True), FakeEntry(folder / "data.bin", file_size=42)])
+
+        with patch.object(cache_storage.os, "scandir", side_effect=fake_scandir):
+            self.assertEqual(cache_storage.tree_bytes(folder), 42)
+        self.assertEqual(scanned, [str(folder)])
+
     def test_page_info_preserves_rotation_crop_and_mixed_sizes_without_rendering(self):
         mixed = self.root / "mixed-pages.pdf"
         with pymupdf.open() as pdf:
