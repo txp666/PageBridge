@@ -92,18 +92,74 @@ def locations(root, documents):
     return groups
 
 
-def file_bytes(path):
+_RUNTIME_BYTES_CACHE = {}
+
+
+def tree_bytes(path):
     try:
-        return 0 if path.is_symlink() else path.stat().st_size
+        if path.is_symlink() or path.is_junction():
+            return 0
+        if not path.is_dir():
+            return path.stat().st_size
     except OSError:
         return 0
+    total = 0
+    stack = [str(path)]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_symlink() or entry.is_junction():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    return total
+
+
+def _stat_signature(path):
+    try:
+        if path.is_symlink() or path.is_junction():
+            return None
+        stat = path.stat()
+        return (stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        return None
+
+
+def _item_bytes(item, *, category=""):
+    if category == "minerU" and (item.name == ".venv" or item.name.startswith("base-python-")):
+        runtime = item.parent
+        ready = _stat_signature(runtime / "ready.json")
+        item_sig = _stat_signature(item)
+        if ready is not None and item_sig is not None:
+            stamp = (ready, _stat_signature(runtime / "setup.log"), item_sig)
+            cached = _RUNTIME_BYTES_CACHE.get(item)
+            if cached is not None and cached[0] == stamp:
+                return cached[1]
+            size = tree_bytes(item)
+            if len(_RUNTIME_BYTES_CACHE) >= 16:
+                _RUNTIME_BYTES_CACHE.clear()
+            _RUNTIME_BYTES_CACHE[item] = (stamp, size)
+            return size
+    return tree_bytes(item)
+
+
+def usage_for(root, documents):
+    return {category: {"bytes": sum(_item_bytes(item, category=category) for item in items),
+                       "count": len(items), "location": str(items[0].parent if category == "minerU" else items[0])}
+            for category, items in locations(Path(root).resolve(), documents).items()}
 
 
 def usage(store):
-    return {category: {"bytes": sum(sum(file_bytes(file) for file in files(item)) if item.is_dir() else file_bytes(item)
-                                   for item in items),
-                       "count": len(items), "location": str(items[0].parent if category == "minerU" else items[0])}
-            for category, items in locations(store.root, store.documents()).items()}
+    return usage_for(store.root, store.documents())
 
 
 def recycle(path):

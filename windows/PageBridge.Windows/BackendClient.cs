@@ -20,6 +20,20 @@ public sealed class BackendClient : IDisposable
     {
         Encoder = JavaScriptEncoder.Create(UnicodeRanges.All)
     };
+    private static readonly HashSet<string> LocalActions = new(StringComparer.Ordinal)
+    {
+        "list", "recover", "import", "rename", "folders", "create_folder", "rename_folder", "delete_folder",
+        "move", "trash", "favorite", "reading", "export", "render", "page_info", "reading_page",
+        "document_navigation", "page_text", "annotations", "save_annotation", "delete_annotation",
+        "export_annotations", "export_notes", "search_document",
+        "literature_cleanup", "literature_settings", "literature_save_settings",
+        "assistant_history", "assistant_clear",
+        "glossaries", "glossary_get", "glossary_create", "glossary_duplicate", "glossary_update",
+        "glossary_delete", "glossary_import", "glossary_export", "glossary_add_terms", "glossary_link",
+        "library_search", "cache_usage", "cache_clear",
+        "profiles", "save_profile", "delete_profile", "set_active", "new_profile",
+        "update_check", "update_download", "update_status", "update_cancel", "update_prepare_install"
+    };
     private readonly SemaphoreSlim rpcGate = new(1, 1);
     private readonly SemaphoreSlim localRpcGate = new(1, 1);
     private readonly SemaphoreSlim jobGate = new(1, 1);
@@ -39,14 +53,7 @@ public sealed class BackendClient : IDisposable
         CancellationToken cancellationToken = default)
     {
         shutdown.Token.ThrowIfCancellationRequested();
-        if (action is "list" or "recover" or "import" or "rename" or "folders"
-            or "create_folder" or "move" or "trash" or "favorite" or "reading"
-            or "export" or "render" or "page_info" or "reading_page" or "document_navigation" or "page_text"
-            or "annotations" or "save_annotation" or "delete_annotation" or "export_annotations"
-            or "export_notes" or "search_document" or "rename_folder" or "delete_folder" or "literature_cleanup" or "literature_settings" or "literature_save_settings" or "assistant_history" or "assistant_clear"
-            or "glossaries" or "glossary_get" or "glossary_create" or "glossary_duplicate" or "glossary_update"
-            or "glossary_delete" or "glossary_import" or "glossary_export" or "glossary_add_terms" or "glossary_link" or "library_search"
-            or "update_check" or "update_download" or "update_status" or "update_cancel" or "update_prepare_install")
+        if (LocalActions.Contains(action))
             return await CallLocalAsync(action, args, cancellationToken).ConfigureAwait(false);
         await rpcGate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
@@ -121,7 +128,7 @@ public sealed class BackendClient : IDisposable
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, shutdown.Token);
         // A timeout kills the session; update_prepare_install re-hashes an
         // installer of up to 2 GB, which can be slow on HDDs or under AV scans.
-        lifetime.CancelAfter(TimeSpan.FromSeconds(action is "import" or "export" or "export_annotations" or "export_notes" or "update_prepare_install" ? 120 : 30));
+        lifetime.CancelAfter(TimeSpan.FromSeconds(action is "import" or "export" or "export_annotations" or "export_notes" or "cache_usage" or "cache_clear" or "update_prepare_install" ? 120 : 30));
         bool acquired = false, received = false;
         LocalSession? session = null;
         try

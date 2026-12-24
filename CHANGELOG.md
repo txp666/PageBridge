@@ -1,5 +1,13 @@
 # 版本记录
 
+## 未发布
+
+- 修复 Windows 打开「翻译服务设置」与「组件与缓存」固定延迟 2–3 秒的问题：面板和弹窗改为立即显示加载态并异步填数，「组件与缓存」支持原地刷新；服务配置与缓存统计统一复用常驻本地会话，避免重复冷启动 Python；缓存统计移出文档库文件锁，并改用 `os.scandir` 与按 `ready.json` 失效的 `.venv` 体积缓存，在毫秒级响应的同时保留完整的 MinerU 本地组件占用统计。（#35）
+
+**English**
+
+- Fix the 2–3 second delay when opening Translation Settings and Components & Cache on Windows: both surfaces now open immediately with a loading state and populate asynchronously, with in-place refresh in Components & Cache; service profile and cache actions now reuse the persistent local bridge session instead of cold-starting Python; and storage usage scanning now runs outside the library lock using `os.scandir` with `ready.json`-keyed caching for `.venv` so full MinerU footprint accounting completes in milliseconds. (#35)
+
 ## 0.7.10 / build 28 — 修复 MinerU 模型下载，支持按需更新
 
 - 修复 MinerU 官方更新表格模型后，首次翻译反复提示下载失败的问题。新安装从固定快照下载，已有的两版表格模型均可继续离线使用。（#32）

@@ -48,6 +48,11 @@ internal sealed class ServiceSettingsView : Grid, IDisposable
     private readonly Button saveButton = SmallButton("保存配置");
     private readonly Button resetButton = SmallButton("重置");
     private readonly Button deleteButton = SmallButton("删除");
+    private readonly Button addButton;
+    private readonly ScrollViewer formScroll;
+    private readonly Grid loadingState = new();
+    private readonly ProgressRing loadingRing = new() { Width = 26, Height = 26, IsActive = true };
+    private readonly TextBlock loadingMessage = Copy("正在加载服务配置…", 13);
     private readonly ProgressRing networkProgress = new() { Width = 18, Height = 18, IsActive = false, Visibility = Visibility.Collapsed };
     private readonly Expander advanced = new() { HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch, Padding = new Thickness(0) };
     private readonly StackPanel customAddressField, localAddressField, manualModelField, keyField, reasoningField;
@@ -60,7 +65,7 @@ internal sealed class ServiceSettingsView : Grid, IDisposable
     private List<JsonObject> profiles = [];
     private JsonObject current = new(), baseline = new();
     private string activeId = "";
-    private bool filling, isNew, manual, credentialInvalidated, disposed, saving;
+    private bool filling, isNew, manual, credentialInvalidated, disposed, saving, initializing = true;
     private List<string>? discoveredModels;
     private CancellationTokenSource? operation;
     private string? operationKind;
@@ -70,18 +75,10 @@ internal sealed class ServiceSettingsView : Grid, IDisposable
         && Uri.TryCreate(address.Text.Trim(), UriKind.Absolute, out var service)
         && service.DnsSafeHost.ToLowerInvariant() is "localhost" or "127.0.0.1" or "::1");
     private string SelectedProxyMode => (proxyMode.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "system";
-    private bool Dirty => isNew || key.Password.Length > 0 || credentialInvalidated || !JsonNode.DeepEquals(Capture(), baseline);
-    internal bool IsBusy => saving || operation is not null;
+    private bool Dirty => !initializing && current.Count > 0 && (isNew || key.Password.Length > 0 || credentialInvalidated || !JsonNode.DeepEquals(Capture(), baseline));
+    internal bool IsBusy => initializing || saving || operation is not null;
 
-    internal static async Task<ServiceSettingsView> CreateAsync(XamlRoot xamlRoot, BackendClient backend, Action onClose,
-        Func<Task> checkUpdates, Func<Task> showCacheSettings)
-    {
-        var view = new ServiceSettingsView(xamlRoot, backend, onClose, checkUpdates, showCacheSettings);
-        await view.InitializeAsync();
-        return view;
-    }
-
-    private ServiceSettingsView(XamlRoot xamlRoot, BackendClient backend, Action onClose,
+    internal ServiceSettingsView(XamlRoot xamlRoot, BackendClient backend, Action onClose,
         Func<Task> checkUpdates, Func<Task> showCacheSettings)
     {
         this.backend = backend;
@@ -123,14 +120,15 @@ internal sealed class ServiceSettingsView : Grid, IDisposable
         var railHeader = new Grid { Margin = new Thickness(9, 0, 0, 12) };
         var railTitle = Copy("我的服务", 12, true); railTitle.Foreground = secondary; railTitle.VerticalAlignment = VerticalAlignment.Center;
         railHeader.Children.Add(railTitle);
-        var add = SmallButton(""); add.Content = ReaderIcons.Make("plus", 15); add.HorizontalAlignment = HorizontalAlignment.Right; add.Padding = new Thickness(6, 2, 6, 2);
+        var add = SmallButton(""); add.Content = ReaderIcons.Make("plus", 15); add.HorizontalAlignment = HorizontalAlignment.Right; add.Padding = new Thickness(6, 2, 6, 2); add.IsEnabled = false;
+        addButton = add;
         ToolTipService.SetToolTip(add, "添加服务配置");
         AutomationProperties.SetName(add, "添加服务配置");
         var addMenu = new MenuFlyout();
         foreach (var item in Providers)
         {
             var entry = new MenuFlyoutItem { Text = item.Title };
-            entry.Click += async (_, _) => { if (!saving && await ConfirmDiscardAsync()) await NewAsync(item.Id); };
+            entry.Click += async (_, _) => { if (!initializing && !saving && await ConfirmDiscardAsync()) await NewAsync(item.Id); };
             addMenu.Items.Add(entry);
             provider.Items.Add(new ComboBoxItem { Content = item.Title, Tag = item.Id });
         }
@@ -219,12 +217,16 @@ internal sealed class ServiceSettingsView : Grid, IDisposable
         testCard.Children.Add(testDisclosure); testCard.Children.Add(testResult); testCard.Children.Add(testError);
         testResult.IsTextSelectionEnabled = true;
         content.Children.Add(Card(testCard)); content.Children.Add(privacy);
-        var scroll = new ScrollViewer { Content = content, Padding = new Thickness(26), HorizontalContentAlignment = HorizontalAlignment.Stretch, HorizontalScrollMode = ScrollMode.Disabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+        formScroll = new ScrollViewer { Content = content, Padding = new Thickness(26), HorizontalContentAlignment = HorizontalAlignment.Stretch, HorizontalScrollMode = ScrollMode.Disabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Visibility = Visibility.Collapsed };
         // A vertical ScrollViewer can otherwise measure a StackPanel wider
         // than its viewport, clipping controls on high-DPI/narrow windows.
-        void FitCards() { content.Width = Math.Max(0, Math.Min(760, scroll.ActualWidth - 52)); content.HorizontalAlignment = HorizontalAlignment.Center; }
-        scroll.SizeChanged += (_, _) => FitCards(); scroll.Loaded += (_, _) => FitCards();
-        Grid.SetColumn(scroll, 1); body.Children.Add(scroll);
+        void FitCards() { content.Width = Math.Max(0, Math.Min(760, formScroll.ActualWidth - 52)); content.HorizontalAlignment = HorizontalAlignment.Center; }
+        formScroll.SizeChanged += (_, _) => FitCards(); formScroll.Loaded += (_, _) => FitCards();
+        Grid.SetColumn(formScroll, 1); body.Children.Add(formScroll);
+        loadingMessage.Foreground = secondary; loadingMessage.TextAlignment = TextAlignment.Center;
+        var loadingStack = new StackPanel { Spacing = 12, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, MaxWidth = 420, Margin = new Thickness(26) };
+        loadingStack.Children.Add(loadingRing); loadingStack.Children.Add(loadingMessage);
+        loadingState.Children.Add(loadingStack); Grid.SetColumn(loadingState, 1); body.Children.Add(loadingState);
 
         var footer = new Grid { Padding = new Thickness(25, 16, 25, 16), ColumnSpacing = 15 };
         footer.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
@@ -286,16 +288,54 @@ internal sealed class ServiceSettingsView : Grid, IDisposable
         };
         saveButton.Click += async (_, _) => await SaveAsync();
         deleteButton.Click += async (_, _) => await DeleteAsync();
+        saveButton.IsEnabled = resetButton.IsEnabled = deleteButton.IsEnabled = false;
+        SetStatus("正在加载服务配置…");
         Loaded += (_, _) => ApplyPalette(ActualTheme == ElementTheme.Dark);
         ActualThemeChanged += (_, _) => ApplyPalette(ActualTheme == ElementTheme.Dark);
         Unloaded += (_, _) => Dispose();
     }
 
-    private async Task InitializeAsync()
+    internal async Task InitializeAsync()
     {
-        await RefreshAsync();
-        var profile = profiles.FirstOrDefault(p => Text(p, "id") == activeId) ?? profiles.FirstOrDefault();
-        if (profile is not null) Load(profile); else await NewAsync("ollama");
+        try
+        {
+            await RefreshAsync();
+            if (disposed) return;
+            var profile = profiles.FirstOrDefault(p => Text(p, "id") == activeId) ?? profiles.FirstOrDefault();
+            if (profile is not null)
+            {
+                initializing = false;
+                Load(profile);
+            }
+            else
+            {
+                var preset = (await backend.CallAsync("new_profile", new JsonObject { ["provider"] = "ollama" }))!.AsObject();
+                if (disposed) return;
+                current = preset;
+                current["name"] = UniqueName(Text(current, "name"));
+                baseline = current.DeepClone().AsObject();
+                isNew = true;
+                credentialInvalidated = false;
+                discoveredModels = null;
+                manual = false;
+                filling = true; key.Password = ""; filling = false;
+                initializing = false;
+                Populate();
+                advanced.IsExpanded = false;
+            }
+            loadingRing.IsActive = false;
+            loadingState.Visibility = Visibility.Collapsed;
+            formScroll.Visibility = Visibility.Visible;
+            UpdateControls(false);
+        }
+        catch (Exception error)
+        {
+            initializing = false;
+            if (disposed) return;
+            loadingRing.IsActive = false;
+            loadingMessage.Text = error.Message;
+            SetStatus(error.Message, true);
+        }
     }
 
     public async Task<bool> RequestCloseAsync()
@@ -509,7 +549,8 @@ internal sealed class ServiceSettingsView : Grid, IDisposable
 
     private void UpdateControls(bool updateStatus = true)
     {
-        if (current.Count == 0) return;
+        addButton.IsEnabled = !initializing && !saving;
+        if (initializing || current.Count == 0) return;
         modelsButton.Content = operationKind == "models" ? "取消" : "获取模型";
         testButton.Content = operationKind == "probe" ? "取消" : "测试连接";
         modelsButton.IsEnabled = !saving && operationKind != "probe" && (IsLocal || (!isNew && !credentialInvalidated) || key.Password.Length > 0);
@@ -581,5 +622,5 @@ internal sealed class ServiceSettingsView : Grid, IDisposable
     private static Button SmallButton(string text) => new() { Content = text, FontSize = 12, Padding = new Thickness(12, 7, 12, 7), CornerRadius = new CornerRadius(6) };
     private static global::Windows.UI.Color Color(uint rgb) => global::Windows.UI.Color.FromArgb(255, (byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb);
     private static SolidColorBrush Brush(uint rgb) => new(Color(rgb));
-    public void Dispose() { if (disposed) return; disposed = true; CancelOperation(); FinishConfirmation(false); filling = true; key.Password = ""; }
+    public void Dispose() { if (disposed) return; disposed = true; loadingRing.IsActive = false; CancelOperation(); FinishConfirmation(false); filling = true; key.Password = ""; }
 }

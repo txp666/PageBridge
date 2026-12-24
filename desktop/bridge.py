@@ -55,12 +55,15 @@ GLOSSARY_ACTIONS = {
     "glossary_export": lambda store, r: store.export_file(r.get("glossary_id"), r.get("destination")),
 }
 DOCUMENT_GLOSSARY_ACTIONS = frozenset({"glossary_add_terms", "glossary_link"})
+SERVICE_ACTIONS = frozenset({"profiles", "save_profile", "delete_profile", "set_active", "new_profile"})
 WRITE_LOCK = threading.Lock()
 MAX_RESPONSE_BYTES = 1048576
-LOCAL_ACTIONS = frozenset({"list", "recover", "import", "rename", "folders", "create_folder", "rename_folder",
-                           "delete_folder", "move", "trash", "favorite", "reading", "export", "render", "page_info",
-                           "reading_page", "assistant_history", "assistant_clear", "library_search",
-                           "cache_usage", "cache_clear"}) | frozenset(GLOSSARY_ACTIONS) | DOCUMENT_GLOSSARY_ACTIONS | READING_ACTIONS | literature.LOCAL_ACTIONS | updates.ACTIONS
+LOCAL_ACTIONS = (frozenset({"list", "recover", "import", "rename", "folders", "create_folder", "rename_folder",
+                            "delete_folder", "move", "trash", "favorite", "reading", "export", "render", "page_info",
+                            "reading_page", "assistant_history", "assistant_clear", "library_search",
+                            "cache_usage", "cache_clear"})
+                 | SERVICE_ACTIONS | frozenset(GLOSSARY_ACTIONS) | DOCUMENT_GLOSSARY_ACTIONS
+                 | READING_ACTIONS | literature.LOCAL_ACTIONS | updates.ACTIONS)
 STREAMING_ACTIONS = frozenset({"translate", "export_reading", "suggest_terms", "update_mineru_models"})
 ENGINE_ROOT = Path(__file__).resolve().parent.parent / "engine"
 
@@ -302,9 +305,27 @@ def dispatch(request, root):
         return assistant_request(request, root)
     if action in literature.NETWORK_ACTIONS:
         return literature_request(request, root)
+    if action == "new_profile":
+        return new_profile(request.get("provider", "ollama"))
+    if action == "cache_usage":
+        with library_lock(root):
+            documents = DocumentStore(root).documents()
+        return cache_storage.usage_for(root, documents)
     # Per-RPC locking protects independent WinUI child processes from clobbering
     # each other's atomic snapshots. Long translation holds no storage lock.
     with library_lock(root):
+        if action == "profiles":
+            services = ServiceStore(root)
+            return {"profiles": services.profiles(), "active_id": services.active_id,
+                    "credential_storage": services.vault.storage_description}
+        if action == "save_profile":
+            return ServiceStore(root).save(request["profile"], request.get("apiKey"))
+        if action == "delete_profile":
+            ServiceStore(root).delete(request["service_id"])
+            return None
+        if action == "set_active":
+            ServiceStore(root).set_active(request["service_id"])
+            return None
         store = DocumentStore(root)
         identifier = request.get("document_id")
         if action == "list": result = store.documents()
@@ -331,23 +352,10 @@ def dispatch(request, root):
         elif action in GLOSSARY_ACTIONS: result = GLOSSARY_ACTIONS[action](GlossaryStore(root, ENGINE_ROOT / "glossaries"), request)
         elif action in DOCUMENT_GLOSSARY_ACTIONS: result = document_glossary(store, GlossaryStore(root, ENGINE_ROOT / "glossaries"), request)
         elif action == "library_search": result = library_search.search(store.documents(), request.get("query"))
-        elif action == "cache_usage": result = cache_storage.usage(store)
         elif action == "cache_clear": result = cache_storage.clear(store, request.get("category"))
         elif action == "literature_settings": result = literature.LiteratureSettings(root).snapshot()
         elif action == "literature_save_settings": result = literature.LiteratureSettings(root).save(request)
         elif action == "literature_cleanup": result = literature.cleanup(root, request.get("operation_id"))
-        elif action == "profiles":
-            services = ServiceStore(root)
-            result = {"profiles": services.profiles(), "active_id": services.active_id,
-                      "credential_storage": services.vault.storage_description}
-        elif action == "save_profile": result = ServiceStore(root).save(request["profile"], request.get("apiKey"))
-        elif action == "delete_profile":
-            ServiceStore(root).delete(request["service_id"])
-            result = None
-        elif action == "set_active":
-            ServiceStore(root).set_active(request["service_id"])
-            result = None
-        elif action == "new_profile": result = new_profile(request.get("provider", "ollama"))
         else:
             raise AppError("不支持的操作。")
     return result
