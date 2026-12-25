@@ -125,7 +125,7 @@ https://pagebridge-downloads-1257631357.cos.ap-hongkong.myqcloud.com/PageBridge/
 
 ### GitHub CI 与发布
 
-安装包、校验文件和两端 OTA 从腾讯云 COS 直连下载，官网 `/download/` 将普通下载跳转到 COS。桶为 `pagebridge-downloads-1257631357`，地域 `ap-hongkong`，对象限定在 `PageBridge/ota/`。发布用户权限见 `scripts/cos-publisher-policy.json`，凭据只存 GitHub Actions secrets：`TENCENT_CLOUD_SECRET_ID`、`TENCENT_CLOUD_SECRET_KEY`；应用不包含存储凭据。桶默认私有、版本控制关闭，只有公开发布文件设置公有读。CI 使用 COS 禁止覆盖头上传版本对象，核对每份文件的大小、SHA-256 和 Range 后才公开 GitHub Release；随后回读并切换签名清单及 `latest.json`，最后清理旧 COS 版本，只保留最新版。若切换步骤中断，在原 release run 选择 **Re-run failed jobs**。GitHub 保留历史资产与独立签名的兼容清单，官网旧更新入口转发兼容清单，确保旧版更新器不因新的 COS 域名白名单而拒绝升级。`cos-check.yml` 用临时测试对象核对权限、禁止覆盖和匿名分段下载，完成后删除测试对象。
+安装包、校验文件和两端 OTA 从腾讯云 COS 直连下载，官网 `/download/` 将普通下载跳转到 COS。桶为 `pagebridge-downloads-1257631357`，地域 `ap-hongkong`，对象限定在 `PageBridge/ota/`。发布用户权限见 `scripts/cos-publisher-policy.json`，凭据只存 GitHub Actions secrets：`TENCENT_CLOUD_SECRET_ID`、`TENCENT_CLOUD_SECRET_KEY`；应用不包含存储凭据。桶默认私有、版本控制关闭，只有公开发布文件设置公有读。CI 使用 COS 禁止覆盖头上传版本对象，核对每份文件的大小、SHA-256 和 Range 后才公开 GitHub Release；随后回读并切换签名清单及 `latest.json`，最后清理更早的 COS 历史版本，保留当前版与上一版以免切换期间分段下载中断。若切换步骤中断，在原 release run 选择 **Re-run failed jobs**。GitHub 保留历史资产与独立签名的兼容清单，官网旧更新入口转发兼容清单，确保旧版更新器不因新的 COS 域名白名单而拒绝升级。`cos-check.yml` 用临时测试对象核对权限、禁止覆盖和匿名分段下载，完成后删除测试对象。
 
 
 - `.github/workflows/ci.yml`：推送 `main` 和 Pull Request 时，在 `macos-15`（arm64）上运行 Swift、引擎、desktop 和脚本测试。

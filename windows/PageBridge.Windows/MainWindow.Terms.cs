@@ -34,31 +34,69 @@ public sealed partial class MainWindow
     private static string? PickedGlossary(ComboBox picker) => (picker.SelectedItem as ComboBoxItem)?.Tag as string is { } tag && tag != NewGlossaryTag ? tag : null;
 
     /// Adds one term while reading and can re-translate the paragraphs that contain it.
-    private async Task AddTermDialogAsync(string source, string context)
+    private async Task AddTermDialogAsync(string source, string context, string translatedContext = "", string target = "")
     {
         if (selected is null) return;
         string documentId = Text(selected, "id");
-        var panel = new StackPanel { Spacing = 12, Width = 460 };
+        var panel = new StackPanel { Spacing = 10, Width = 470 };
         if (context.Length > 0)
         {
-            panel.Children.Add(new TextBlock { Text = "所在段落（可选中复制要固定的词）", FontSize = 11, Opacity = .65 });
+            panel.Children.Add(new TextBlock { Text = "原文段落（可选中复制术语原文）", FontSize = 11, Opacity = .65 });
             panel.Children.Add(new Border
             {
-                Child = new ScrollViewer { Content = new TextBlock { Text = context, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true, FontSize = 13 }, MaxHeight = 110 },
+                Child = new ScrollViewer { Content = new TextBlock { Text = context, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true, FontSize = 13 }, MaxHeight = 90 },
+                Padding = new Thickness(8), CornerRadius = new CornerRadius(6), Background = Dark ? Brush(45, 45, 45) : Brush(238, 238, 238)
+            });
+        }
+        if (translatedContext.Length > 0)
+        {
+            panel.Children.Add(new TextBlock { Text = "当前译文（可选中复制固定译法）", FontSize = 11, Opacity = .65 });
+            panel.Children.Add(new Border
+            {
+                Child = new ScrollViewer { Content = new TextBlock { Text = translatedContext, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true, FontSize = 13 }, MaxHeight = 90 },
                 Padding = new Thickness(8), CornerRadius = new CornerRadius(6), Background = Dark ? Brush(45, 45, 45) : Brush(238, 238, 238)
             });
         }
         var sourceBox = new TextBox { Header = "原文", Text = source, PlaceholderText = "例如 servo drive", MaxLength = 200 };
-        var targetBox = new TextBox { Header = "译文", PlaceholderText = "留空表示保留原文不译", MaxLength = 200 };
+        var targetBox = new TextBox { Header = "译文", Text = target, PlaceholderText = "留空表示保留原文不译", MaxLength = 200 };
         var picker = await WritableGlossaryPickerAsync(null);
         picker.Header = "术语表";
         bool canRetranslate = HasReading && translationCancellation is null && !translationPreparing;
         var retranslate = new CheckBox { Content = "立即重译阅读稿中包含这个术语的段落", IsChecked = canRetranslate, IsEnabled = canRetranslate };
+        var impactText = new TextBlock { FontSize = 11, Foreground = Blue, TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
         var error = new TextBlock { FontSize = 12, TextWrapping = TextWrapping.Wrap, Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.OrangeRed) };
-        panel.Children.Add(sourceBox); panel.Children.Add(targetBox); panel.Children.Add(picker); panel.Children.Add(retranslate);
+        panel.Children.Add(sourceBox); panel.Children.Add(targetBox); panel.Children.Add(picker); panel.Children.Add(retranslate); panel.Children.Add(impactText);
         panel.Children.Add(new TextBlock { Text = "这个术语表会关联到当前文档，之后翻译和单段重试都会带上。英文按整词匹配（含常见词形变化），大写缩写区分大小写。", FontSize = 11, Opacity = .65, TextWrapping = TextWrapping.Wrap });
         panel.Children.Add(error);
         var dialog = new ContentDialog { XamlRoot = root.XamlRoot, Title = "加入术语表", Content = panel, PrimaryButtonText = "加入", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Primary };
+        int previewGen = 0;
+        int matchedPreviewCount = -1;
+        async Task RefreshImpactAsync()
+        {
+            if (!HasReading) return;
+            int gen = ++previewGen;
+            string term = sourceBox.Text.Trim();
+            if (term.Length == 0) { matchedPreviewCount = -1; impactText.Visibility = Visibility.Collapsed; dialog.PrimaryButtonText = "加入"; return; }
+            try
+            {
+                await Task.Delay(150);
+                if (gen != previewGen) return;
+                var res = await backend.CallAsync("preview_term_impact", new JsonObject { ["document_id"] = documentId, ["term"] = term });
+                if (gen != previewGen) return;
+                int matched = res?["matched_blocks"]?.GetValue<int>() ?? 0;
+                int skipped = res?["protected_edited_blocks"]?.GetValue<int>() ?? 0;
+                matchedPreviewCount = matched;
+                string skippedNote = skipped > 0 ? $"（自动跳过已手改的 {skipped} 段）" : "";
+                impactText.Text = matched > 0 ? $"预计影响当前阅读稿 {matched} 段{skippedNote}。" : $"当前阅读稿中没有需要重译的匹配段落{skippedNote}。";
+                impactText.Visibility = Visibility.Visible;
+                dialog.PrimaryButtonText = (retranslate.IsChecked == true && canRetranslate && matched > 0) ? $"加入并重译（{matched} 段）" : "加入";
+            }
+            catch { }
+        }
+        sourceBox.TextChanged += (_, _) => _ = RefreshImpactAsync();
+        retranslate.Checked += (_, _) => _ = RefreshImpactAsync();
+        retranslate.Unchecked += (_, _) => { dialog.PrimaryButtonText = "加入"; };
+        if (source.Trim().Length > 0) _ = RefreshImpactAsync();
         dialog.PrimaryButtonClick += async (_, args) =>
         {
             var deferral = args.GetDeferral();
@@ -73,7 +111,8 @@ public sealed partial class MainWindow
         };
         if (await ShowDialogAsync(dialog) != ContentDialogResult.Primary) return;
         await ReloadAsync(documentId);
-        if (retranslate.IsChecked == true && Text(selected, "id") == documentId) await RunTranslationAsync(null, new[] { sourceBox.Text.Trim() });
+        bool shouldRetranslate = retranslate.IsChecked == true && Text(selected, "id") == documentId && matchedPreviewCount != 0;
+        if (shouldRetranslate) await RunTranslationAsync(null, new[] { sourceBox.Text.Trim() });
         else status.Text = "已加入术语表";
     }
 

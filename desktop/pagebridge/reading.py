@@ -18,7 +18,8 @@ from urllib.parse import urlsplit
 
 import pymupdf
 
-from .core import AppError, atomic_file, atomic_json, sha256
+from .core import AppError, atomic_file, atomic_json, sha256, verified_sha256
+from . import structured as structured_reading
 
 READING_ACTIONS = frozenset({"document_navigation", "page_text", "annotations", "save_annotation",
                             "delete_annotation", "export_annotations", "export_notes", "search_document"})
@@ -79,7 +80,7 @@ def _source(store, request, require_revision=False):
     if not source.is_relative_to(store.root / "documents"):
         raise AppError("PDF 存储路径无效。")
     try:
-        digest = sha256(source)
+        digest = sha256(source) if require_revision else verified_sha256(source)
         if require_revision and request.get("source_sha256") != digest:
             raise AppError("PDF 内容已变化，请重新打开文档。旧批注仍保留在原版本中。")
         pdf = pymupdf.open(source)
@@ -88,7 +89,7 @@ def _source(store, request, require_revision=False):
     except Exception:
         raise AppError("无法读取 PDF，请检查文件是否存在及是否有访问权限。") from None
     try:
-        if not pdf.is_pdf or pdf.is_encrypted or pdf.needs_pass or pdf.page_count < 1:
+        if not pdf.is_pdf or pdf.needs_pass or pdf.page_count < 1:
             raise AppError("无法读取加密或无页面的 PDF。")
         # Annotations belong to the original PDF; "variant" is part of their stored binding.
         yield record, source, pdf, {"document_id": record["id"], "variant": "original", "source_sha256": digest}
@@ -248,6 +249,85 @@ def _page_links(page, page_count):
             break
         links.append(item)
     return links
+
+
+def _search_translation_pages(root, record, query, start, end):
+    if not record.get("reading_path"):
+        return []
+    try:
+        _, (_, pages_by_number, _, _) = structured_reading._committed_snapshot_for_doc(root, record)
+    except AppError:
+        return []
+    lowered = query.casefold()
+    hits = []
+    for number in range(start, end):
+        page = pages_by_number.get(number + 1)
+        if not page:
+            continue
+        rects = []
+        excerpt = None
+        count = 0
+        for block in page.get("blocks", ()):
+            if block.get("status") != "translated":
+                continue
+            source = (block.get("sourceText") or "").strip()
+            text = (block.get("translatedText") or "").strip()
+            if not text or text == source:
+                continue
+            folded = text.casefold()
+            occurrences = folded.count(lowered)
+            if occurrences <= 0:
+                continue
+            count += occurrences
+            if excerpt is None:
+                flat = " ".join(text.split())
+                idx = flat.casefold().find(lowered)
+                excerpt = flat[max(0, idx - 60):max(0, idx - 60) + 220]
+            bbox = block.get("bbox")
+            if isinstance(bbox, list) and len(bbox) == 4:
+                x0, y0, x1, y1 = bbox
+                rects.append({"x": round(x0, 2), "y": round(y0, 2), "width": round(x1 - x0, 2), "height": round(y1 - y0, 2)})
+        if count > 0:
+            hits.append({"page": number, "text": excerpt or "", "rects": rects[:200], "count": count, "in_translation": True})
+    return hits
+
+
+def search_document_for_doc(root, record, request):
+    source = Path(record["input_path"]).resolve()
+    if not source.is_relative_to(Path(root).resolve() / "documents"):
+        raise AppError("PDF 存储路径无效。")
+    try:
+        digest = verified_sha256(source)
+        pdf = pymupdf.open(source)
+    except AppError:
+        raise
+    except Exception:
+        raise AppError("无法读取 PDF，请检查文件是否存在及是否有访问权限。") from None
+    try:
+        if not pdf.is_pdf or pdf.needs_pass or pdf.page_count < 1:
+            raise AppError("无法读取加密或无页面的 PDF。")
+        binding = {"document_id": record["id"], "variant": "original", "source_sha256": digest}
+        mode = request.get("mode", "original")
+        if mode not in ("original", "translated", "dual"):
+            mode = "original"
+        query = _string(request.get("query"), 200, "请输入不超过 200 字的搜索词。").strip()
+        if not query:
+            raise AppError("请输入搜索词。")
+        start = _integer(request.get("start_page", 0), "搜索页码无效。", high=pdf.page_count - 1)
+        reading_sha = record.get("reading_sha256") or ""
+        if mode == "translated":
+            end = min(pdf.page_count, start + 24)
+            translation_hits = _search_translation_pages(root, record, query, start, end)
+            return {"source_sha256": digest, "reading_sha256": reading_sha, "hits": [], "translation_hits": translation_hits,
+                    "next_page": end if end < pdf.page_count else None,
+                    "page_count": pdf.page_count, "truncated": False}
+        result = _search_document(pdf, binding, request)
+        end = result["next_page"] if result["next_page"] is not None else pdf.page_count
+        result["reading_sha256"] = reading_sha
+        result["translation_hits"] = _search_translation_pages(root, record, query, start, end) if mode == "dual" else []
+        return result
+    finally:
+        pdf.close()
 
 
 def _search_document(pdf, binding, request):

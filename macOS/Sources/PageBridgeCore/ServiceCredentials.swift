@@ -37,13 +37,36 @@ public final class ServiceCredentials {
         return try await task.value
     }
 
+    public func hasProtectedEnvelope(for id: UUID) -> Bool {
+        FileManager.default.fileExists(atPath: credentialFile(for: id).path)
+    }
+
+    private func prefersTouchID(for service: ServiceConfiguration) -> Bool {
+        service.credentialProtection != .keychain && access.hasTouchID
+    }
+
     private func loadKey(for service: ServiceConfiguration) async throws -> String {
         let file = credentialFile(for: service.id)
+        if service.credentialProtection == .keychain {
+            if let key = try access.readKeychain(service.id), !key.isEmpty {
+                if FileManager.default.fileExists(atPath: file.path) {
+                    try? writeProtected(nil, to: file)
+                }
+                return key
+            }
+        }
         if let data = try protectedData(at: file) {
-            return try await access.unlock(data, for: service)
+            let key = try await access.unlock(data, for: service)
+            if service.credentialProtection == .keychain && !key.isEmpty {
+                do {
+                    try access.writeKeychain(key, for: service.id)
+                    try? writeProtected(nil, to: file)
+                } catch {}
+            }
+            return key
         }
         guard let key = try access.readKeychain(service.id), !key.isEmpty else { return "" }
-        if access.hasTouchID {
+        if prefersTouchID(for: service) {
             // A failed migration must leave the working Keychain item available.
             do { try writeProtected(access.seal(key, for: service), to: file) }
             catch { return key }
@@ -81,8 +104,11 @@ public final class ServiceCredentials {
         guard reads[id] == nil else { throw Self.busy }
         let file = credentialFile(for: id)
         let oldData = try protectedData(at: file)
-        if oldData != nil || (key != nil && access.hasTouchID) {
-            let data = try key.map { try access.seal($0, for: service) }
+        if key != nil, service.credentialProtection == .touchID, !access.hasTouchID {
+            throw BridgeError.message("当前无法使用 Touch ID（例如处于合盖模式），请打开指纹识别后保存，或将“密钥保护”切换为“登录钥匙串”。")
+        }
+        if let key, prefersTouchID(for: service) {
+            let data = try access.seal(key, for: service)
             try writeProtected(data, to: file)
             do { try commit() }
             catch {
@@ -90,9 +116,30 @@ public final class ServiceCredentials {
                 try writeProtected(oldData, to: file)
                 throw error
             }
-            if previous?.kind == .openAI && (oldData == nil || key == nil) {
+            if previous?.kind == .openAI && oldData == nil {
                 try? access.deleteKeychain(id, allowAuthentication: false)
             }
+        } else if key == nil && oldData != nil {
+            try writeProtected(nil, to: file)
+            do { try commit() }
+            catch {
+                cache[id] = nil
+                try writeProtected(oldData, to: file)
+                throw error
+            }
+            if previous?.kind == .openAI {
+                try? access.deleteKeychain(id, allowAuthentication: false)
+            }
+        } else if let key, oldData != nil {
+            // Switching an existing Touch ID profile to Login Keychain or overwriting in clamshell mode.
+            try access.writeKeychain(key, for: id)
+            do { try commit() }
+            catch {
+                cache[id] = nil
+                try? access.deleteKeychain(id, allowAuthentication: false)
+                throw error
+            }
+            try? writeProtected(nil, to: file)
         } else {
             let oldKey: String?
             if let previous, previous.kind == .openAI {

@@ -121,6 +121,7 @@ final class ServiceProviderTests: XCTestCase {
     func testOpenAIModelsUseSupportedReasoningEffort() throws {
         let models: [(String, String?)] = [("gpt-6-astra", "low"), ("gpt-6.1-sol", "low"),
                                           ("gpt-6.2-astra", "low"), ("gpt-6.2-sol", "low"),
+                                          ("gpt-6.3-astra", "low"),
                                           ("gpt-6.1-terra", "none"), ("gpt-6-sol", "none"), ("gpt-6-luna", "none"),
                                           ("gpt-7-test-model", nil)]
         for (model, effort) in models {
@@ -159,8 +160,26 @@ final class ServiceProviderTests: XCTestCase {
     }
 
     func testNonChatModelsAreNotOfferedForOpenAI() throws {
-        let data = Data(#"{"data":[{"id":"gpt-6-luna"},{"id":"text-embedding-3-small"},{"id":"gpt-image-1"},{"id":"gpt-realtime"},{"id":"whisper-1"},{"id":"sora-2"}]}"#.utf8)
-        XCTAssertEqual(try ServiceConnectionTester.parseModels(data, kind: .openAI, provider: .openAI), ["gpt-6-luna"])
+        let data = Data(#"{"data":[{"id":"gpt-6-luna"},{"id":"gpt-6-research"},{"id":"gpt-4o-search-preview"},{"id":"text-embedding-3-small"},{"id":"gpt-image-1"},{"id":"gpt-realtime"},{"id":"whisper-1"},{"id":"sora-2"}]}"#.utf8)
+        XCTAssertEqual(try ServiceConnectionTester.parseModels(data, kind: .openAI, provider: .openAI), ["gpt-6-luna", "gpt-6-research"])
+    }
+
+    func testCapabilitiesContractMatchesSwiftProvidersAndRuntimeIdentityIsCompact() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let jsonURL = repoRoot.appendingPathComponent("engine/model-capabilities.json")
+        let data = try Data(contentsOf: jsonURL)
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let providers = try XCTUnwrap(root["providers"] as? [[String: Any]])
+        let byID = Dictionary(uniqueKeysWithValues: providers.compactMap { entry -> (String, [String: Any])? in
+            guard let id = entry["id"] as? String else { return nil }
+            return (id, entry)
+        })
+        for provider in ServiceProvider.allCases {
+            let spec = try XCTUnwrap(byID[provider.rawValue], "Missing \(provider.rawValue) in model-capabilities.json")
+            XCTAssertEqual(spec["suggestedModels"] as? [String], provider.suggestedModels, provider.rawValue)
+            XCTAssertEqual(spec["baseURL"] as? String, provider.baseURL, provider.rawValue)
+        }
+        XCTAssertFalse(RuntimeIdentity.current().compactLine.isEmpty)
     }
 
     func testInvalidModelListDoesNotReplacePresets() {

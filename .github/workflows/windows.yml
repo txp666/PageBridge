@@ -86,6 +86,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Packaging boundary tests failed.' }
           dotnet run --project windows/PageBridge.BackendChecks -c Release
           if ($LASTEXITCODE -ne 0) { throw 'Local RPC STA regression check failed.' }
+          dotnet run --project windows/PageBridge.GeometryChecks -c Release
+          if ($LASTEXITCODE -ne 0) { throw 'Page scroll geometry check failed.' }
       - name: Compile WinUI, package ZIP and compile Setup.exe with Inno Setup
         run: |
           & scripts/build-windows.ps1 -SkipEngineSetup *> validation/windows/build.log

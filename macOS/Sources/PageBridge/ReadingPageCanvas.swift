@@ -21,11 +21,17 @@ struct ReadingPageCanvas: NSViewRepresentable {
     var decorations: [StructuredReadingDecoration] = []
     var backgroundImage: NSImage?
     var backgroundBlocks: Set<String>?
+    var mathCrops: [String: [String: StructuredReadingInlineImage]] = [:]
+    var cacheScope: String = ""
+    var searchQuery: String = ""
+    var highlightedBlockIDs: Set<String> = []
 
     func makeNSView(context: Context) -> ReadingPageCanvasView { ReadingPageCanvasView() }
     func updateNSView(_ view: ReadingPageCanvasView, context: Context) {
         view.configure(image: image, pageSize: pageSize, placements: placements, decorations: decorations,
-                       backgroundImage: backgroundImage, backgroundBlocks: backgroundBlocks)
+                       backgroundImage: backgroundImage, backgroundBlocks: backgroundBlocks,
+                       mathCrops: mathCrops, cacheScope: cacheScope,
+                       searchQuery: searchQuery, highlightedBlockIDs: highlightedBlockIDs)
     }
 }
 
@@ -41,13 +47,25 @@ final class ReadingPageCanvasView: NSView {
     private var decorations: [StructuredReadingDecoration] = []
     private var decorationMask: CGPath?
     private var movedEquationRects: [CGRect] = []
+    private var searchQuery: String = ""
+    private var highlightedBlockIDs: Set<String> = []
 
     func configure(image: NSImage, pageSize: CGSize, placements: [ReadingCanvasPlacement],
                    decorations: [StructuredReadingDecoration] = [], backgroundImage: NSImage? = nil,
-                   backgroundBlocks: Set<String>? = nil) {
+                   backgroundBlocks: Set<String>? = nil,
+                   mathCrops: [String: [String: StructuredReadingInlineImage]] = [:],
+                   cacheScope: String = "", searchQuery: String = "",
+                   highlightedBlockIDs: Set<String> = []) {
         guard self.image !== image || self.pageSize != pageSize || self.placements != placements
                 || self.decorations != decorations || self.backgroundImage !== backgroundImage
-                || self.backgroundBlocks != backgroundBlocks else { return }
+                || self.backgroundBlocks != backgroundBlocks
+                || self.searchQuery != searchQuery
+                || self.highlightedBlockIDs != highlightedBlockIDs else { return }
+        let layoutInputsUnchanged = self.image === image && self.pageSize == pageSize
+            && self.placements == placements && self.decorations == decorations
+            && self.backgroundImage === backgroundImage && self.backgroundBlocks == backgroundBlocks
+        self.searchQuery = searchQuery; self.highlightedBlockIDs = highlightedBlockIDs
+        if layoutInputsUnchanged { needsDisplay = true; return }
         self.image = image; self.pageSize = pageSize; self.placements = placements
         self.backgroundImage = backgroundImage; self.backgroundBlocks = backgroundBlocks
         self.decorations = decorations
@@ -57,16 +75,24 @@ final class ReadingPageCanvasView: NSView {
                 StructuredReadingPageGeometry.rect($0.bbox, pageSize: pageSize)?.insetBy(dx: -0.75, dy: -0.75)
             }
         }
-        layouts = Dictionary(uniqueKeysWithValues: placements.filter {
-            $0.overlaysTranslation && (backgroundBlocks == nil || (backgroundImage != nil && backgroundBlocks!.contains($0.id)))
+        layouts = Dictionary(uniqueKeysWithValues: placements.filter { placement in
+            placement.overlaysTranslation && (
+                backgroundBlocks == nil
+                || placement.block.editedByUser == true
+                || (backgroundImage != nil && backgroundBlocks!.contains(placement.id))
+            )
         }.map { placement in
             let block = placement.block
-            let crops = StructuredReadingMathImages.crops(for: block, image: image, pageSize: pageSize)
-            return (placement.id, StructuredReadingTextLayout.fit(text: block.translatedText ?? "", in: placement.rect.size,
+            let crops = mathCrops[block.id] ?? StructuredReadingMathImages.crops(for: block, image: image, pageSize: pageSize)
+            let template = crops.count == block.inlineMath?.count ? block.translatedTemplate : nil
+            let minimumFont: CGFloat = block.sourceType == "table_cell" ? 6.5 : 8
+            let text = block.translatedText ?? ""
+            let cacheKey = "\(cacheScope)|\(block.id)|\(text.hashValue)|\(template?.hashValue ?? 0)|\(Int((placement.rect.width * 10).rounded()))|\(Int((placement.rect.height * 10).rounded()))|\(Int((placement.preferredFontSize * 10).rounded()))|\(placement.alignment?.rawValue ?? "")|\(block.sourceBold.map { $0 ? 1 : 0 } ?? -1)|\(crops.count)"
+            return (placement.id, StructuredReadingTextLayout.cachedFit(cacheKey: cacheKey, text: text, in: placement.rect.size,
                 preferredFontSize: placement.preferredFontSize, heading: placement.block.kind == "heading",
                 backgroundColor: block.backgroundColor, foregroundColor: block.foregroundColor,
-                template: crops.count == block.inlineMath?.count ? block.translatedTemplate : nil,
-                inlineImages: crops, minimumFontSize: block.sourceType == "table_cell" ? 6.5 : 8,
+                template: template,
+                inlineImages: crops, minimumFontSize: minimumFont,
                 firstLineIndent: block.firstLineIndent ?? 0, sourceBold: block.sourceBold, alignment: placement.alignment))
         })
         needsDisplay = true
@@ -88,6 +114,11 @@ final class ReadingPageCanvasView: NSView {
             // The prepared page already retains photos, vector shapes and tables.
             // Only original text belonging to listed blocks was removed upstream.
             drawSource(backgroundImage ?? image)
+            for placement in placements where layouts[placement.id] != nil && (backgroundImage == nil || !(backgroundBlocks?.contains(placement.id) ?? true)) {
+                let rgb = placement.block.backgroundColor ?? [255, 255, 255]
+                NSColor(calibratedRed: rgb[0] / 255, green: rgb[1] / 255, blue: rgb[2] / 255, alpha: 1).setFill()
+                placement.rect.fill()
+            }
         } else {
             drawSource(image)
             for placement in placements where layouts[placement.id] != nil {
@@ -111,6 +142,20 @@ final class ReadingPageCanvasView: NSView {
             }
         }
         for placement in placements {
+            if !highlightedBlockIDs.isEmpty && highlightedBlockIDs.contains(placement.id) {
+                let highlightColor = NSColor.systemYellow.withAlphaComponent(0.38)
+                highlightColor.setFill()
+                if let layout = layouts[placement.id] {
+                    let rects = layout.highlightRects(for: searchQuery, in: placement.rect)
+                    if rects.isEmpty {
+                        NSBezierPath(roundedRect: placement.rect, xRadius: 2, yRadius: 2).fill()
+                    } else {
+                        for r in rects { NSBezierPath(roundedRect: r, xRadius: 1.5, yRadius: 1.5).fill() }
+                    }
+                } else {
+                    NSBezierPath(roundedRect: placement.rect, xRadius: 2, yRadius: 2).fill()
+                }
+            }
             layouts[placement.id]?.draw(in: placement.rect)
         }
         for placement in placements {

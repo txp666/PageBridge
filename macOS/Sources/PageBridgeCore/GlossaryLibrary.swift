@@ -52,6 +52,24 @@ public struct Glossary: Identifiable, Equatable, Sendable {
     }
 }
 
+public struct GlossaryCompilation: Sendable, Equatable {
+    public let text: String
+    public let totalEntries: Int
+    public let includedEntries: Int
+    public let matchedEntries: Int
+    public let droppedUserEntries: Int
+    public let droppedBuiltInEntries: Int
+
+    public var isTruncated: Bool { droppedUserEntries > 0 || droppedBuiltInEntries > 0 }
+    public var warningMessage: String? {
+        guard isTruncated else { return nil }
+        if droppedUserEntries > 0 {
+            return "术语超出单次上限（已优先保留命中词条共 \(includedEntries) 条，仍有 \(droppedUserEntries) 条自定义术语未附带）。"
+        }
+        return "已优先保留文档相关及自定义术语共 \(includedEntries) 条（自动精简 \(droppedBuiltInEntries) 条未出现的内置术语）。"
+    }
+}
+
 /// Built-in glossaries ship read-only with the engine; the user's own live in `glossaries.json`.
 public struct GlossaryLibrary: Sendable {
     public static let maximumGlossaries = 200
@@ -69,10 +87,84 @@ public struct GlossaryLibrary: Sendable {
         return all.first { $0.id == id }
     }
 
-    /// The selected glossaries as one engine text: built-ins first, so the user's own entries win.
-    public func combinedText(_ ids: [String]) -> String {
+    /// The selected glossaries as one engine text: user overrides win and 4-tier priority avoids dropping user entries.
+    public func combinedText(_ ids: [String], limit: Int = 100_000) -> String {
+        compile(ids, documentText: nil, maxUnicodeScalars: limit).text
+    }
+
+    public func compile(_ ids: [String], documentText: String? = nil,
+                        maxUnicodeScalars: Int = Glossary.maximumCharacters,
+                        maxEntries: Int = 5_000) -> GlossaryCompilation {
         let chosen = Set(ids)
-        return (builtIn + user).filter { chosen.contains($0.id) }.map(\.text).joined(separator: "\n")
+        var dedup: [String: (source: String, target: String, isUser: Bool, order: Int)] = [:]
+        var order = 0
+        for (isUser, group) in [(false, builtIn), (true, user)] {
+            for item in group where chosen.contains(item.id) {
+                for (source, target) in GlossaryFile.entries(item.text) {
+                    let key = source.lowercased()
+                    dedup[key] = (source, target, isUser, order)
+                    order += 1
+                }
+            }
+        }
+        let loweredDoc = (documentText ?? "").lowercased()
+        func occurs(_ source: String) -> Bool {
+            guard !loweredDoc.isEmpty else { return false }
+            let lower = source.lowercased()
+            let probe: String
+            if lower.count > 3 && (lower.hasSuffix("y") || lower.hasSuffix("ics")) {
+                probe = String(lower.dropLast())
+            } else {
+                probe = lower
+            }
+            return loweredDoc.contains(probe)
+        }
+        struct RankedEntry {
+            let tier: Int
+            let order: Int
+            let source: String
+            let target: String
+            let isUser: Bool
+            let matched: Bool
+        }
+        let ranked = dedup.values.map { item -> RankedEntry in
+            let matched = occurs(item.source)
+            let tier = (item.isUser && matched) ? 0 : matched ? 1 : item.isUser ? 2 : 3
+            return RankedEntry(tier: tier, order: item.order, source: item.source, target: item.target,
+                               isUser: item.isUser, matched: matched)
+        }.sorted { lhs, rhs in
+            lhs.tier != rhs.tier ? lhs.tier < rhs.tier : lhs.order < rhs.order
+        }
+        var kept: [(isUser: Bool, order: Int, line: String)] = []
+        var usedScalars = 0
+        var matchedCount = 0
+        var droppedUser = 0
+        var droppedBuiltIn = 0
+        for item in ranked {
+            let line = GlossaryFile.line(source: item.source, target: item.target)
+            let needed = line.unicodeScalars.count + (kept.isEmpty ? 0 : 1)
+            if kept.count < maxEntries && usedScalars + needed <= maxUnicodeScalars {
+                kept.append((item.isUser, item.order, line))
+                usedScalars += needed
+                if item.matched { matchedCount += 1 }
+            } else if item.isUser {
+                droppedUser += 1
+            } else {
+                droppedBuiltIn += 1
+            }
+        }
+        kept.sort { lhs, rhs in
+            if lhs.isUser != rhs.isUser { return !lhs.isUser && rhs.isUser }
+            return lhs.order < rhs.order
+        }
+        return GlossaryCompilation(
+            text: kept.map(\.line).joined(separator: "\n"),
+            totalEntries: dedup.count,
+            includedEntries: kept.count,
+            matchedEntries: matchedCount,
+            droppedUserEntries: droppedUser,
+            droppedBuiltInEntries: droppedBuiltIn
+        )
     }
 
     /// Source-language terms whose rendering appears in a question, so a Chinese question
@@ -176,7 +268,7 @@ public struct GlossaryLibrary: Sendable {
         return trimmed.isEmpty ? "未命名术语表" : String(trimmed.prefix(Glossary.maximumNameLength))
     }
     static func checkedText(_ text: String) throws -> String {
-        guard text.count <= Glossary.maximumCharacters else { throw BridgeError.message("术语表超过 100,000 字符，请删减后再保存。") }
+        guard text.unicodeScalars.count <= Glossary.maximumCharacters else { throw BridgeError.message("术语表超过 100,000 字符，请删减后再保存。") }
         return text
     }
 }

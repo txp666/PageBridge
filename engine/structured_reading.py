@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from collections import Counter
 from contextlib import asynccontextmanager
+import copy
 from datetime import datetime, timezone
 import hashlib
 from html import escape
@@ -791,6 +792,8 @@ def parser_worker_count(requested=None):
 async def parse_with_mineru(root, input_path, selected, temporary, worker_count, finish_page):
     command = [runtime_python(root), ENGINE / "mineru_bridge.py", "--serve", "--input", input_path, "--output", temporary]
     env = runtime_environment(root)
+    threads = max(1, min(PARSE_THREADS, (os.cpu_count() or 1) // max(1, worker_count)))
+    env["OMP_NUM_THREADS"] = env["MINERU_INTRA_OP_NUM_THREADS"] = str(threads)
     remaining = iter(selected)
 
     async def parse_worker():
@@ -869,7 +872,8 @@ async def parse_pages(input_path, dimensions, selected, temporary, events, sourc
             add_decorations(input_path, number, page)
         except Exception:
             page = {"pageNumber": number, "width": width, "height": height, "status": "source_fallback",
-                    "error": "本页解析未完成，已保留原页；可以重新生成阅读稿。", "blocks": []}
+                    "parseFailed": True,
+                    "error": "本页解析未完成，已保留原页；可单独重试本页。", "blocks": []}
         pages[number] = page
         report_progress()
 
@@ -915,8 +919,14 @@ def load_reading(path, input_hash, page_count, languages=None):
                            else "阅读稿与当前原文不匹配，请重新生成阅读稿。") from None
 
 
+class RateLimitExhaustedError(Exception):
+    pass
+
+
 def translation_error(error):
     import httpx
+    if isinstance(error, RateLimitExhaustedError):
+        return "接口触发限流保护，本批未完成段落已暂停请求，可稍后重试。"
     if isinstance(error, httpx.HTTPStatusError):
         return {401: "服务拒绝了 API Key，请检查服务设置后重试本段。", 403: "服务拒绝访问，请检查服务设置后重试本段。",
                 429: "服务请求过于频繁，请稍后重试本段。"}.get(error.response.status_code, "翻译服务返回错误，请重试本段。")
@@ -951,18 +961,80 @@ def table_cell_messages(source, source_language, target_language, terminology=""
             {"role": "user", "content": passage}]
 
 
-async def model_text(client, service, messages, *, response_format=None):
+from rate_limit import RETRYABLE_STATUSES as _RETRYABLE_STATUSES, RateLimitCoordinator, SERVER_ERROR_BACKOFFS as _RETRY_BACKOFFS
+_THINK_BLOCK_RE = re.compile(r"(?is)^<think>.*?</think>\s*")
+_THINK_OPEN_RE = re.compile(r"(?is)^<think>")
+
+
+def strip_thinking(text):
+    """Remove leading <think>...</think> reasoning blocks; fail closed if unclosed."""
+    cleaned = text.strip()
+    while match := _THINK_BLOCK_RE.match(cleaned):
+        cleaned = cleaned[match.end():].strip()
+    if _THINK_OPEN_RE.match(cleaned) or not cleaned:
+        raise IncompleteTranslation()
+    return cleaned
+
+
+def strip_json_fence(text):
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", cleaned, count=1)
+        if cleaned.endswith("```"):
+            cleaned = cleaned[:-3]
+    return cleaned.strip()
+
+
+async def model_text(client, service, messages, *, response_format=None, coordinator=None):
+    import httpx
     from worker import provider_request_options, token_limit_key
+    limiter = coordinator or RateLimitCoordinator()
+    if limiter.exhausted:
+        raise RateLimitExhaustedError()
     payload = {"model": service["model"], "stream": False, "messages": messages}
     payload.update(provider_request_options(service))
     if response_format is not None:
         payload["response_format"] = response_format
     payload.setdefault(token_limit_key(service), 8192)
-    response = await client.post(service["baseURL"] + "/chat/completions", json=payload,
-                                 headers={"Authorization": "Bearer " + service["apiKey"]})
-    if 300 <= response.status_code < 400:
-        raise ValueError("redirect")
-    response.raise_for_status()
+    url = service["baseURL"] + "/chat/completions"
+    headers = {"Authorization": "Bearer " + service["apiKey"]}
+    rate_limit_attempts = 0
+    server_attempts = 0
+    max_429_retries = 4
+    waited_cooldown = 0.0
+    while True:
+        if limiter.exhausted:
+            raise RateLimitExhaustedError()
+        if limiter.cooldown_until > waited_cooldown:
+            waited_cooldown = await limiter.wait_turn_async()
+        if limiter.exhausted:
+            raise RateLimitExhaustedError()
+        try:
+            response = await client.post(url, json=payload, headers=headers)
+            if 300 <= response.status_code < 400:
+                raise ValueError("redirect")
+            response.raise_for_status()
+            break
+        except httpx.HTTPStatusError as error:
+            status = error.response.status_code
+            if status == 429:
+                if rate_limit_attempts >= max_429_retries or not limiter.record_429(error.response.headers, rate_limit_attempts):
+                    if limiter.exhausted:
+                        raise RateLimitExhaustedError() from error
+                    raise
+                rate_limit_attempts += 1
+                continue
+            if status not in _RETRYABLE_STATUSES or server_attempts >= len(_RETRY_BACKOFFS):
+                raise
+            delay = limiter.jittered_backoff(_RETRY_BACKOFFS[server_attempts])
+            server_attempts += 1
+            await asyncio.sleep(delay)
+        except (httpx.ConnectError, httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError):
+            if server_attempts >= len(_RETRY_BACKOFFS):
+                raise
+            delay = limiter.jittered_backoff(_RETRY_BACKOFFS[server_attempts])
+            server_attempts += 1
+            await asyncio.sleep(delay)
     if len(response.content) > 2_000_000:
         raise ValueError("response_size")
     choice = response.json()["choices"][0]
@@ -972,7 +1044,7 @@ async def model_text(client, service, messages, *, response_format=None):
         raise ValueError("unexpected_finish_reason")
     if finish == "length" or not isinstance(content, str) or not content.strip():
         raise IncompleteTranslation()
-    return content.strip()
+    return strip_thinking(content)
 
 
 def store_translation(block, translated, model):
@@ -991,9 +1063,13 @@ def store_translation(block, translated, model):
     else:
         block.update(translatedText=translated, status="translated")
     block.pop("error", None)
+    block.pop("editedByUser", None)
 
 
-async def translate_block(client, block, service, source_language, target_language, terms=()):
+async def translate_block(client, block, service, source_language, target_language, terms=(), *, coordinator=None, backup=None, restored_ids=None):
+    if backup is None:
+        had_valid_translation = block.get("status") == "translated" and bool((block.get("translatedText") or "").strip())
+        backup = copy.deepcopy(block) if had_valid_translation else None
     block.pop("reviewed", None)
     formulas = block.get("inlineMath", [])
     passage = block.get("sourceTemplate", block["sourceText"]) if formulas else block["sourceText"]
@@ -1024,7 +1100,7 @@ async def translate_block(client, block, service, source_language, target_langua
     numbers = TABLE_NUMBER.findall(passage) if table_cell else None
 
     async def complete(messages):
-        content = await model_text(client, service, messages)
+        content = await model_text(client, service, messages, coordinator=coordinator)
         if formula_markers(content) != expected:
             raise IncompleteTranslation()
         if numbers is not None and TABLE_NUMBER.findall(content) != numbers:
@@ -1046,17 +1122,29 @@ async def translate_block(client, block, service, source_language, target_langua
                 if len(glossary.missed(found, revised)) < len(missed):
                     translated = revised
         store_translation(block, translated, service["model"])
+        if backup is not None and block.get("status") != "translated":
+            block.clear()
+            block.update(copy.deepcopy(backup))
+            if restored_ids is not None:
+                restored_ids.add(block["id"])
     except Exception as error:
-        block.pop("translatedText", None)
-        block.pop("translatedTemplate", None)
-        block.update(status="source_fallback", error=translation_error(error), model=service["model"])
+        if backup is not None:
+            block.clear()
+            block.update(copy.deepcopy(backup))
+            if restored_ids is not None:
+                restored_ids.add(block["id"])
+        else:
+            block.pop("translatedText", None)
+            block.pop("translatedTemplate", None)
+            block.update(status="source_fallback", error=translation_error(error), model=service["model"])
 
 
-def review_batches(blocks):
+def review_batches(blocks, skip_ids=()):
     """Bound context to the selected passages on one page, including during retries."""
+    skip = set(skip_ids) if skip_ids else set()
     batch, size = [], 0
     for block in blocks:
-        if block["status"] == "source_fallback":
+        if block["status"] == "source_fallback" or block["id"] in skip:
             continue
         source = block.get("sourceTemplate", block["sourceText"])
         draft = block.get("translatedTemplate", block.get("translatedText", source))
@@ -1073,7 +1161,7 @@ def review_batches(blocks):
         yield batch
 
 
-async def review_edits(client, service, messages, ids, *, field="corrections"):
+async def review_edits(client, service, messages, ids, *, field="corrections", coordinator=None):
     import httpx
     row = {"type": "object", "properties": {"id": {"type": "string", "enum": ids}, "text": {"type": "string"}},
            "required": ["id", "text"], "additionalProperties": False}
@@ -1081,13 +1169,13 @@ async def review_edits(client, service, messages, ids, *, field="corrections"):
               "required": [field], "additionalProperties": False}
     try:
         raw = await model_text(client, service, messages, response_format={"type": "json_schema", "json_schema":
-                               {"name": "page_review", "strict": True, "schema": schema}})
+                               {"name": "page_review", "strict": True, "schema": schema}}, coordinator=coordinator)
     except httpx.HTTPStatusError as error:
         if error.response.status_code not in (400, 422):
             raise
         # OpenAI-compatible services may support text replies only.
-        raw = await model_text(client, service, messages)
-    corrections = json.loads(raw)[field]
+        raw = await model_text(client, service, messages, coordinator=coordinator)
+    corrections = json.loads(strip_json_fence(raw))[field]
     if not isinstance(corrections, list):
         raise ValueError("invalid_review")
     edits = {r["id"]: r["text"] for r in corrections}
@@ -1096,7 +1184,7 @@ async def review_edits(client, service, messages, ids, *, field="corrections"):
     return edits
 
 
-async def review_translations(client, batch, service, source_language, target_language, terms, *, table_caption=None):
+async def review_translations(client, batch, service, source_language, target_language, terms, *, table_caption=None, coordinator=None):
     """Ask for corrections in context. Keep each first-pass result until a valid edit arrives."""
     import httpx
     items = [item for _, item in batch]
@@ -1133,12 +1221,12 @@ async def review_translations(client, batch, service, source_language, target_la
         messages = [{"role": "system", "content": system}, {"role": "user", "content": json.dumps(inputs, ensure_ascii=False)}]
         ids = [item["id"] for item in items]
         if table_caption is not None:
-            changes = await review_edits(client, service, messages, ids, field="translations")
+            changes = await review_edits(client, service, messages, ids, field="translations", coordinator=coordinator)
             if set(changes) != set(ids):
                 return
         else:
-            changes = await review_edits(client, service, messages, ids)
-    except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, IncompleteTranslation):
+            changes = await review_edits(client, service, messages, ids, coordinator=coordinator)
+    except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, IncompleteTranslation, RateLimitExhaustedError):
         return
     for block, item in batch:
         if item["id"] in changes:
@@ -1180,6 +1268,18 @@ def reading_destination(request):
 
 
 def copy_reading_background(previous, reading, page):
+    if digest := page.get("backgroundSHA256"):
+        src = background_path(previous, page["pageNumber"])
+        dst = background_path(reading, page["pageNumber"])
+        try:
+            read_background(previous, page)
+            try:
+                os.link(src, dst)
+            except OSError:
+                shutil.copy2(src, dst)
+            return
+        except (OSError, ValueError):
+            raise ReadingError("已有阅读稿的原页背景无法读取，请重新打开阅读稿。") from None
     try:
         data = read_background(previous, page)
     except (OSError, ValueError):
@@ -1252,6 +1352,80 @@ async def rebuild_reading(request, events):
         events.emit("result", **result, message=f"已修复 {recovered} 段已有译文的原页显示。")
 
 
+def _bbox_iou(a, b):
+    if not (isinstance(a, list) and len(a) == 4 and isinstance(b, list) and len(b) == 4):
+        return 0.0
+    ix0, iy0 = max(a[0], b[0]), max(a[1], b[1])
+    ix1, iy1 = min(a[2], b[2]), min(a[3], b[3])
+    if ix1 <= ix0 or iy1 <= iy0:
+        return 0.0
+    inter = (ix1 - ix0) * (iy1 - iy0)
+    area_a = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
+    area_b = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+    union = area_a + area_b - inter
+    return inter / union if union > 0 else 0.0
+
+
+def _migrate_edited_blocks(old_page, parsed_page):
+    """Safely migrate user-edited blocks onto a re-parsed page, or preserve old_page on failure/conflict."""
+    old_blocks = old_page.get("blocks") or []
+    new_blocks = parsed_page.get("blocks") or []
+    has_valuable_old = any(b.get("status") == "translated" or b.get("editedByUser") is True for b in old_blocks)
+    if (parsed_page.get("status") == "source_fallback" or not new_blocks) and has_valuable_old:
+        return old_page, {b["id"] for b in old_blocks}, True
+    edited_old = [b for b in old_blocks if b.get("editedByUser") is True and b.get("status") == "translated"]
+    if not edited_old:
+        return parsed_page, set(), False
+
+    def norm_text(block):
+        return " ".join((block.get("sourceText") or "").split())
+
+    def math_sig(block):
+        return [f.get("latex", "") for f in (block.get("inlineMath") or []) if isinstance(f, dict)]
+
+    used_indices = set()
+    matches = []
+    for eb in edited_old:
+        sig = (eb.get("kind"), norm_text(eb), tuple(math_sig(eb)))
+        candidates = [
+            idx for idx, nb in enumerate(new_blocks)
+            if idx not in used_indices
+            and (nb.get("kind"), norm_text(nb), tuple(math_sig(nb))) == sig
+        ]
+        if len(candidates) > 1:
+            iou_hits = [idx for idx in candidates if _bbox_iou(eb.get("bbox"), new_blocks[idx].get("bbox")) >= 0.5]
+            candidates = iou_hits
+        if len(candidates) != 1:
+            return old_page, {b["id"] for b in old_blocks}, True
+        used_indices.add(candidates[0])
+        matches.append((eb, candidates[0]))
+
+    migrated_page = copy.deepcopy(parsed_page)
+    protected_ids = set()
+    for eb, idx in matches:
+        nb = migrated_page["blocks"][idx]
+        nb["status"] = "translated"
+        nb["editedByUser"] = True
+        nb["translatedText"] = eb["translatedText"]
+        nb.pop("error", None)
+        if "model" in eb:
+            nb["model"] = eb["model"]
+        old_math = eb.get("inlineMath") or []
+        new_math = nb.get("inlineMath") or []
+        if new_math and eb.get("translatedTemplate") and len(old_math) == len(new_math):
+            template = eb["translatedTemplate"]
+            # Remap via temporary placeholders to prevent collision when token sets overlap.
+            for pos, om in enumerate(old_math):
+                template = template.replace(om["token"], f"__PB_MIGRATE_{pos}__")
+            for pos, nm in enumerate(new_math):
+                template = template.replace(f"__PB_MIGRATE_{pos}__", nm["token"])
+            nb["translatedTemplate"] = template
+        elif "translatedTemplate" in nb:
+            nb.pop("translatedTemplate", None)
+        protected_ids.add(nb["id"])
+    return migrated_page, protected_ids, False
+
+
 async def translate(request, events):
     from worker import model_client
     import pymupdf
@@ -1269,21 +1443,57 @@ async def translate(request, events):
     source_language, target_language = request["sourceLanguage"], request["targetLanguage"]
     destination = reading_destination(request)
     retry_ids = request.get("retryBlockIds")
+    retry_pages = request.get("retryPages")
     retry_terms = request.get("retryTerms")
     append = bool(request.get("appendPages"))
     parse_workers = request.get("parseWorkers")
-    if not (retry_ids or retry_terms or append):
+    if not (retry_ids or retry_pages or retry_terms or append):
         check_batch_size(selected)
     with tempfile.TemporaryDirectory(prefix=".pagebridge-reading-", dir=destination.parent) as folder:
         temporary = Path(folder)
         # Retries and appends build on the committed draft; only a full run parses every page.
         changing = None
-        if retry_ids or retry_terms or append:
+        retry_page_set = set()
+        protected_block_ids = set()
+        preserved_conflict_pages = 0
+        effective_retry_ids = set(retry_ids or ())
+        if retry_ids or retry_pages or retry_terms or append:
             document = load_reading(request["readingPath"], input_hash, count, (source_language, target_language))
             if retry_ids:
                 found = {b["id"] for p in document["pages"] for b in p["blocks"]}
                 if any(identifier not in found for identifier in retry_ids):
                     raise ReadingError("未找到待重试的译文块，请重新打开阅读稿。")
+            if retry_pages:
+                if any(not 0 <= idx < count for idx in retry_pages):
+                    raise ReadingError("待重试的页码超出原文页数。")
+                retry_page_numbers = sorted(idx + 1 for idx in retry_pages)
+                existing_set = set(document["selectedPages"])
+                if not set(retry_page_numbers) <= existing_set:
+                    raise ReadingError("待重试的页面不在当前阅读稿范围内，请使用追加翻译。")
+                check_batch_size(retry_page_numbers)
+                retry_page_set = set(retry_page_numbers)
+                replaced_old_block_ids = {
+                    b["id"] for p in document["pages"]
+                    if p["pageNumber"] in retry_page_set
+                    for b in p["blocks"]
+                }
+                effective_retry_ids -= replaced_old_block_ids
+                reparsed = await parse_pages(source, dimensions, retry_page_numbers, temporary, events,
+                                             source_language=source_language, parse_workers=parse_workers)
+                by_number = {p["pageNumber"]: p for p in document["pages"]}
+                for parsed_page in reparsed:
+                    page_num = parsed_page["pageNumber"]
+                    old_page = by_number.get(page_num)
+                    if old_page is not None:
+                        merged_page, page_protected, preserved = _migrate_edited_blocks(old_page, parsed_page)
+                        by_number[page_num] = merged_page
+                        protected_block_ids.update(page_protected)
+                        if preserved:
+                            preserved_conflict_pages += 1
+                    else:
+                        by_number[page_num] = parsed_page
+                document["pages"] = [by_number[n] for n in sorted(by_number)]
+                document["selectedPages"] = sorted(by_number)
             if append:
                 existing = set(document["selectedPages"])
                 added = [number for number in selected if number not in existing]
@@ -1307,24 +1517,29 @@ async def translate(request, events):
         translate_tables = document.setdefault("translateTables", True)
         term_patterns = [glossary.compile_entry(term, None)[2] for term in retry_terms or ()]
         def wanted(page, block):
+            if block["id"] in protected_block_ids:
+                return False
             if not translate_tables and (block["kind"] == "table" or block.get("sourceType") in
                                          ("table_cell", "table_caption", "table_footnote")):
                 return False
-            if retry_ids:
-                return block["id"] in retry_ids
+            if retry_page_set or retry_ids:
+                return (page["pageNumber"] in retry_page_set) or (block["id"] in effective_retry_ids)
             if retry_terms:
-                return any(pattern.search(block["sourceText"]) for pattern in term_patterns)
+                return block.get("editedByUser") is not True and any(pattern.search(block["sourceText"]) for pattern in term_patterns)
             return changing is None or page["pageNumber"] in changing
         from reading_formulas import refine_inline_formulas
         pending = []
         page_passages = []
         repeats = []
         field_captions = {}
-        selected_count = 0
+        pre_translate_backups = {}
         for page in document["pages"]:
             selected_blocks = [b for b in page["blocks"] if b["kind"] not in ("formula", "figure", "code")
                                and b["sourceText"].strip() and b.get("sourceType") not in ("page_number", "native_table")
                                and not is_numeric_fragment(b["sourceText"]) and wanted(page, b)]
+            for b in selected_blocks:
+                if b.get("status") == "translated" and bool((b.get("translatedText") or "").strip()):
+                    pre_translate_backups[b["id"]] = copy.deepcopy(b)
             refine_inline_formulas(source, page["pageNumber"], selected_blocks)
             cells = {}
             if any(b.get("sourceType") == "table_cell" for b in selected_blocks):
@@ -1336,9 +1551,8 @@ async def translate(request, events):
             page_passages.extend(groups)
             repeats.extend(duplicates)
             pending.extend(b for group in groups for b in group)
-            selected_count += len(selected_blocks)
-        if retry_ids or retry_terms:
-            changing = {p["pageNumber"] for p in document["pages"] if any(b in pending for b in p["blocks"])}
+        if retry_page_set or retry_ids or retry_terms:
+            changing = retry_page_set | {p["pageNumber"] for p in document["pages"] if any(b in pending for b in p["blocks"])}
         committed = temporary / "committed"
         committed.mkdir()
         reading = committed / "reading.json"
@@ -1348,25 +1562,36 @@ async def translate(request, events):
                     continue
                 copy_reading_background(request["readingPath"], reading, page)
         service = request["service"]
-        terms = glossary.parse(request.get("glossary"))
+        batch_source_text = "\n".join(block.get("sourceText", "") for block in pending)
+        terms = glossary.parse(request.get("glossary"), document_text=batch_source_text)
         semaphore = asyncio.Semaphore(service["concurrency"])
+        coordinator = RateLimitCoordinator()
+        restored_ids = set()
         complete = 0
         async with model_client(service) as client:
             async def one(block):
                 nonlocal complete
                 async with semaphore:
-                    await translate_block(client, block, service, source_language, target_language, terms)
+                    await translate_block(client, block, service, source_language, target_language, terms,
+                                          coordinator=coordinator, backup=pre_translate_backups.get(block["id"]),
+                                          restored_ids=restored_ids)
                     complete += 1
                     events.emit("progress", stage="translate", progress=0.45 + 0.39 * complete / max(1, len(pending)),
                                 message=f"正在翻译阅读稿（{complete}/{len(pending)} 段）。")
             await asyncio.gather(*(one(block) for block in pending))
-            batches = [batch for passages in page_passages for batch in review_batches(passages)]
+            if coordinator.exhausted or (retry_ids and not retry_page_set and len(pending) == 1
+                                         and pending[0].get("sourceType") != "table_cell" and not pending[0].get("inlineMath")):
+                batches = []
+            else:
+                batches = [batch for passages in page_passages for batch in review_batches(passages, skip_ids=restored_ids)]
             reviewed = 0
             async def review(batch):
                 nonlocal reviewed
                 async with semaphore:
+                    if coordinator.exhausted:
+                        return
                     await review_translations(client, batch, service, source_language, target_language, terms,
-                                              table_caption=field_captions.get(batch[0][0]["id"]))
+                                              table_caption=field_captions.get(batch[0][0]["id"]), coordinator=coordinator)
                     reviewed += 1
                     events.emit("progress", stage="translate", progress=0.84 + 0.11 * reviewed / len(batches),
                                 message=f"正在按原页上下文校对（{reviewed}/{len(batches)} 批）。")
@@ -1374,7 +1599,13 @@ async def translate(request, events):
         # Reuse a completed field label only for the selected occurrences of
         # that exact source. Each occurrence retains its own source geometry.
         for first, *others in repeats:
+            first_failed = first["id"] in restored_ids or first.get("status") != "translated"
             for other in others:
+                if first_failed and other["id"] in pre_translate_backups:
+                    other.clear()
+                    other.update(copy.deepcopy(pre_translate_backups[other["id"]]))
+                    restored_ids.add(other["id"])
+                    continue
                 for key in ("status", "model", "translatedText", "reviewed", "error"):
                     if key in first:
                         other[key] = first[key]
@@ -1391,8 +1622,22 @@ async def translate(request, events):
             add_page_background(source, page, reading_path=reading)
             await asyncio.sleep(0)
         batch_partial = any(page["status"] in ("partial", "source_fallback") for page in rendered)
+        retranslated_count = sum(1 for b in pending if b["id"] not in restored_ids and b.get("status") == "translated")
         document["model"] = service["model"]
         result = await publish_reading(request, document, reading, destination)
-        events.emit("result", **result, batchPartial=batch_partial, retranslatedBlocks=selected_count,
-                    message=(f"已按术语重译 {selected_count} 段。" if retry_terms and pending else "阅读稿中没有包含该术语的段落。" if retry_terms
-                             else "阅读稿已生成，部分内容保留原文，可逐块重试。" if document["status"] == "partial" else "对照阅读稿已生成，请结合原页阅读表格与公式。"))
+        extra = {"rateLimitPaused": coordinator.exhausted}
+        if coordinator.retry_after_s is not None:
+            extra["retryAfterSeconds"] = coordinator.retry_after_s
+        if coordinator.exhausted:
+            msg = "接口触发限流保护，已保存已完成段落并暂停自动续译；稍后可继续重试。"
+        elif retry_terms and pending:
+            msg = f"已按术语重译 {retranslated_count} 段。"
+        elif retry_terms:
+            msg = "阅读稿中没有包含该术语的段落。"
+        elif document["status"] == "partial":
+            msg = "阅读稿已生成，部分内容保留原文，可逐块重试。"
+        else:
+            msg = "对照阅读稿已生成，请结合原页阅读表格与公式。"
+        if preserved_conflict_pages:
+            msg += f" 其中 {preserved_conflict_pages} 页保留了原有手改或有效译文。"
+        events.emit("result", **result, **extra, batchPartial=batch_partial, retranslatedBlocks=retranslated_count, message=msg)

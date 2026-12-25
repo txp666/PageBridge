@@ -13,7 +13,7 @@ MAX_PER_PASSAGE = 40
 SEPARATOR = re.compile(r"\t|\s*=>\s*|\s*→\s*|\s*=\s*")
 
 
-def parse(text):
+def parse(text, document_text=None):
     entries = {}
     for line in (text or "").splitlines():
         line = line.strip()
@@ -24,12 +24,31 @@ def parse(text):
         target = parts[1].strip() if len(parts) > 1 else ""
         if not source or len(source) > MAX_TERM or len(target) > MAX_TERM:
             continue
-        # A later line for the same term replaces the earlier one.
+        # Parse all lines before capping so later user overrides always replace earlier built-ins.
         entries.pop(source.casefold(), None)
         entries[source.casefold()] = (source, target or None)
-        if len(entries) >= MAX_ENTRIES:
-            break
-    return [compile_entry(source, target) for source, target in entries.values()]
+    items = list(entries.values())
+    if len(items) > MAX_ENTRIES:
+        if document_text:
+            lowered_doc = document_text.casefold()
+            matched = []
+            unmatched = []
+            for entry in items:
+                src = entry[0]
+                key = src[:-1].casefold() if len(src) > 3 and src.lower().endswith(("y", "ics")) else src.casefold()
+                if key in lowered_doc:
+                    matched.append(entry)
+                else:
+                    unmatched.append(entry)
+            if len(matched) >= MAX_ENTRIES:
+                items = matched[-MAX_ENTRIES:]
+            else:
+                remaining = MAX_ENTRIES - len(matched)
+                items = unmatched[-remaining:] + matched
+        else:
+            # Keep the tail entries (user glossaries are appended after built-ins).
+            items = items[-MAX_ENTRIES:]
+    return [compile_entry(source, target) for source, target in items]
 
 
 def compile_entry(source, target):

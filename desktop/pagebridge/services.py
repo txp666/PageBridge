@@ -13,19 +13,22 @@ import urllib.parse
 import urllib.request
 import uuid
 
-from service_options import LOOPBACK_HOSTS, ServiceOptionError, openai_reasoning_effort, proxy_settings
+from service_options import (
+    LOOPBACK_HOSTS,
+    ServiceOptionError,
+    is_chat_model,
+    models_query_params,
+    openai_reasoning_effort,
+    provider_extra_body,
+    provider_presets,
+    proxy_settings,
+    token_limit_key_for_provider,
+)
 
 from .core import AppError, atomic_json
 
 
-PRESETS = {
-    "ollama": {"name": "Ollama · 本机", "kind": "ollama", "baseURL": "http://127.0.0.1:11434", "models": ["qwen3.5:35b-a3b-int4"]},
-    "deepSeek": {"name": "DeepSeek", "kind": "openai", "baseURL": "https://api.deepseek.com", "models": ["deepseek-flash", "deepseek-v4-pro"]},
-    "alibaba": {"name": "阿里云百炼（北京）", "kind": "openai", "baseURL": "https://dashscope.aliyuncs.com/compatible-mode/v1", "models": ["qwen-plus", "qwen-flash"]},
-    "siliconFlow": {"name": "硅基流动（中国站）", "kind": "openai", "baseURL": "https://api.siliconflow.cn/v1", "models": ["deepseek-ai/DeepSeek-V4-Flash"]},
-    "openAI": {"name": "OpenAI", "kind": "openai", "baseURL": "https://api.openai.com/v1", "models": ["gpt-6-luna"]},
-    "custom": {"name": "自定义 API", "kind": "openai", "baseURL": "https://api.example.com/v1", "models": []},
-}
+PRESETS = provider_presets()
 
 
 def new_profile(provider="ollama"):
@@ -265,8 +268,23 @@ def _model_opener(profile):
     return urllib.request.build_opener(*handlers)
 
 
+def _pagebridge_version():
+    for candidate in (Path(__file__).resolve().parents[2] / "VERSION.json",
+                      Path(__file__).resolve().parents[1] / "VERSION.json"):
+        try:
+            data = json.loads(candidate.read_text(encoding="utf-8"))
+            if isinstance(data.get("version"), str) and data["version"]:
+                return data["version"]
+        except (OSError, ValueError, TypeError):
+            pass
+    return "0.8.0"
+
+
+_USER_AGENT = f"PageBridge/{_pagebridge_version()} (Windows)"
+
+
 def _http_request(endpoint, api_key, body=None):
-    headers = {"Accept": "application/json", "Content-Type": "application/json", "User-Agent": "PageBridge/Windows"}
+    headers = {"Accept": "application/json", "Content-Type": "application/json", "User-Agent": _USER_AGENT}
     if api_key:
         if any(c in api_key for c in "\r\n\0"):
             raise AppError("API Key 格式无效。")
@@ -303,13 +321,8 @@ def _chat_body(p, messages, max_tokens, temperature=0):
     if p["kind"] == "ollama":
         body.update(think=False, options={"num_predict": max_tokens, "temperature": temperature})
         return body
-    body["max_completion_tokens" if p["provider"] == "openAI" else "max_tokens"] = max_tokens
-    if p["provider"] == "deepSeek":
-        body["thinking"] = {"type": "disabled"}
-    if p["provider"] == "alibaba" and p["model"] in {"qwen-plus", "qwen-flash"}:
-        body["enable_thinking"] = False
-    if p["provider"] == "siliconFlow" and p["model"] == "deepseek-ai/DeepSeek-V4-Flash":
-        body["enable_thinking"] = False
+    body[token_limit_key_for_provider(p["provider"])] = max_tokens
+    body.update(provider_extra_body(p["provider"], p["model"]))
     effort = openai_reasoning_effort(p["provider"], p["model"], p.get("reasoningEffort", "auto"))
     if effort is not None:
         body["reasoning_effort"] = effort
@@ -335,15 +348,25 @@ def _chat_text(p, data, limit):
 def list_models(profile, api_key=""):
     p = validate_profile(profile, require_model=False)
     endpoint = _ollama_root(p["baseURL"]) + "/api/tags" if p["kind"] == "ollama" else p["baseURL"] + "/models"
-    if p["provider"] == "siliconFlow":
-        endpoint += "?sub_type=chat"
+    query = models_query_params(p["provider"])
+    if query:
+        endpoint += "?" + urllib.parse.urlencode(query)
     data = _request(p, api_key, endpoint)
     try:
         entries = data["models" if p["kind"] == "ollama" else "data"]
         if not isinstance(entries, list):
             raise ValueError()
-        names = {item.get("name") if p["kind"] == "ollama" else item.get("id") for item in entries if isinstance(item, dict)}
-        return sorted(n for n in names if isinstance(n, str) and 0 < len(n) <= 256)[:2000]
+        names = set()
+        for item in entries:
+            if not isinstance(item, dict):
+                continue
+            raw = item.get("name") if p["kind"] == "ollama" else (item.get("id") or item.get("model"))
+            if not is_chat_model(p["provider"], raw, item.get("output_modalities")):
+                continue
+            names.add(raw.strip())
+        if not names:
+            raise ValueError()
+        return sorted(names)[:2000]
     except (KeyError, TypeError, ValueError):
         raise AppError("服务未返回有效的模型列表，可手动填写模型 ID。") from None
 

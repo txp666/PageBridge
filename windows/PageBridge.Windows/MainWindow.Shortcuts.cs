@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using global::Windows.System;
@@ -20,6 +21,15 @@ public sealed partial class MainWindow
         AddShortcut((VirtualKey)188, VirtualKeyModifiers.Control, SettingsAsync);
         AddShortcut(VirtualKey.F, VirtualKeyModifiers.Control,
             () => { ShowDocumentSearch(); return Task.CompletedTask; }, () => selected is not null && settingsOverlay is null);
+        AddShortcut(VirtualKey.F, VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift,
+            LibrarySearchAsync, () => settingsOverlay is null);
+        bool DocumentSearchActive() => selected is not null && settingsOverlay is null && documentSearchBar.Visibility == Visibility.Visible && searchHitsList.Count > 0;
+        AddShortcut(VirtualKey.F3, VirtualKeyModifiers.None, () => { StepDocumentSearchHit(1); return Task.CompletedTask; }, DocumentSearchActive);
+        AddShortcut(VirtualKey.F3, VirtualKeyModifiers.Shift, () => { StepDocumentSearchHit(-1); return Task.CompletedTask; }, DocumentSearchActive);
+        AddShortcut(VirtualKey.G, VirtualKeyModifiers.Control, () => { StepDocumentSearchHit(1); return Task.CompletedTask; }, DocumentSearchActive);
+        AddShortcut(VirtualKey.G, VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift, () => { StepDocumentSearchHit(-1); return Task.CompletedTask; }, DocumentSearchActive);
+        AddShortcut(VirtualKey.D, VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift,
+            () => AddTermDialogAsync(originalPages.Selection?.Text.Trim() ?? "", ""), () => selected is not null && settingsOverlay is null);
 
         bool ReaderAvailable() => selected is not null && settingsOverlay is null;
         Task ZoomBy(double change) { SetReaderZoom(magnification + change); return Task.CompletedTask; }

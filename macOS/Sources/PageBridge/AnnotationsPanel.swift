@@ -43,9 +43,12 @@ struct AnnotationsPanel: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             Divider()
-            HStack {
+            HStack(spacing: 8) {
                 Button("导出批注 PDF") { workspace.exportAnnotatedPDF() }
                 Button("导出笔记") { workspace.exportNotes() }
+                Button("复制笔记") { _ = workspace.copyNotesMarkdown() }
+                    .disabled(workspace.currentAnnotations.isEmpty)
+                    .help("将全部阅读笔记以 Markdown 格式复制到剪贴板")
             }.font(.callout).padding().disabled(!workspace.hasDocument)
         }
         .frame(minWidth: 260, maxWidth: .infinity, maxHeight: .infinity, alignment: .top)

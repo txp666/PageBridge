@@ -15,16 +15,25 @@ struct PaperAssistantPanel: View {
     let onSaveNote: (String) -> Void
     /// Source-language glossary terms for a question asked in the target language.
     var expansionTerms: (String) -> [String] = { _ in [] }
+    var incomingSelectionRequest: (id: UUID, page: Int, text: String)? = nil
     @State private var mode: PaperAssistantMode = .paper
+    @State private var overrideSelection: (page: Int, text: String)? = nil
     @State private var question = ""
     @State private var confirmClear = false
     @State private var notice: String?
     @State private var feedbackHeight: CGFloat = 16
 
+    private var activeSelectionText: String {
+        if let overrideSelection, !overrideSelection.text.isEmpty { return overrideSelection.text }
+        return selectionText
+    }
+    private var activeSelectionPage: Int {
+        overrideSelection?.page ?? page
+    }
     private var messages: [PaperAssistantMessage] { model.messages(for: document) }
-    private var previewID: String { "\(document.id)|\(document.inputSHA256)|\(page)|\(mode.rawValue)|\(selectionText.count)|\(String(selectionText.prefix(PaperAssistantLimits.selectionCharacters)))" }
+    private var previewID: String { "\(document.id)|\(document.inputSHA256)|\(activeSelectionPage)|\(mode.rawValue)|\(activeSelectionText.count)|\(String(activeSelectionText.prefix(PaperAssistantLimits.selectionCharacters)))" }
     private var quickQuestionsDisabled: Bool {
-        service == nil || model.isBusy || (mode == .selection && selectionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        service == nil || model.isBusy || (mode == .selection && activeSelectionText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
     }
     private var disabled: Bool {
         quickQuestionsDisabled || question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || question.count > PaperAssistantLimits.questionCharacters
@@ -57,8 +66,17 @@ struct PaperAssistantPanel: View {
         }
         .frame(minWidth: 300, idealWidth: 346, maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(Color(nsColor: .controlBackgroundColor))
-        .task(id: previewID) { await model.preview(document: document, mode: mode, page: page, selection: selectionText) }
-        .onChange(of: document.id) { _, _ in question = ""; notice = nil; confirmClear = false }
+        .task(id: previewID) { await model.preview(document: document, mode: mode, page: activeSelectionPage, selection: activeSelectionText) }
+        .onChange(of: document.id) { _, _ in question = ""; notice = nil; confirmClear = false; overrideSelection = nil }
+        .onChange(of: selectionText) { _, newValue in
+            if !newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { overrideSelection = nil }
+        }
+        .onChange(of: incomingSelectionRequest?.id, initial: true) { _, _ in
+            if let req = incomingSelectionRequest, !req.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                overrideSelection = (req.page, req.text)
+                mode = .selection
+            }
+        }
         .confirmationDialog("清空这份文档的助手对话？", isPresented: $confirmClear, titleVisibility: .visible) {
             Button("清空当前对话", role: .destructive) { model.clear(document: document) }
         } message: { Text("只删除这份文档的对话记录，不删除 PDF 或阅读笔记。") }
@@ -151,9 +169,9 @@ struct PaperAssistantPanel: View {
                         .accessibilityIdentifier("AssistantScope")
                 }.frame(height: 28)
             }.frame(height: 28)
-            if mode == .selection && !selectionText.isEmpty {
-                Text("已选择 \(selectionText.count.formatted()) 字").font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
-                    .help(String(selectionText.prefix(600)) + (selectionText.count > 600 ? "…" : ""))
+            if mode == .selection && !activeSelectionText.isEmpty {
+                Text("已选择 \(activeSelectionText.count.formatted()) 字").font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
+                    .help(String(activeSelectionText.prefix(600)) + (activeSelectionText.count > 600 ? "…" : ""))
             }
             TextField("询问文档内容、条款或操作步骤…", text: $question, axis: .vertical)
                 .font(.system(size: 12)).textFieldStyle(.plain).lineLimit(3...6).frame(minHeight: 48).padding(8)
@@ -224,7 +242,7 @@ struct PaperAssistantPanel: View {
     }
     private func send(_ text: String) {
         guard let service, !model.isBusy else { return }
-        let started = model.send(question: text, document: document, mode: mode, page: page, selection: selectionText,
+        let started = model.send(question: text, document: document, mode: mode, page: activeSelectionPage, selection: activeSelectionText,
                    service: service, extraTerms: expansionTerms(text), apiKey: { try await apiKey(service) })
         if started { question = ""; notice = nil }
     }

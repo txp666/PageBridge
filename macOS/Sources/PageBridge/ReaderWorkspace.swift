@@ -11,6 +11,8 @@ final class ReaderWorkspace: ObservableObject {
     @Published var errorMessage: String?
     /// Set by the window: puts selected source text into the add-term sheet.
     var onAddTerm: ((String) -> Void)?
+    /// Set by the window: opens the paper assistant pre-scoped to selected text.
+    var onAskAssistant: ((String) -> Void)?
     @Published private(set) var document: DocumentRecord?
     @Published private var items: [ReadingAnnotation] = []
     private var store: AnnotationStore?
@@ -19,6 +21,7 @@ final class ReaderWorkspace: ObservableObject {
     private var selectionRegions: [AnnotationRegion] = []
     private var reader: WeakReader?
     private var lastDocumentKey = ""
+    private var openGeneration = 0
     /// The window's undo manager. Text fields share it, so their typing undoes first.
     weak var undoManager: UndoManager?
     @MainActor private final class WeakReader {
@@ -45,24 +48,43 @@ final class ReaderWorkspace: ObservableObject {
         document = record
         guard key != lastDocumentKey else { return }
         lastDocumentKey = key
+        openGeneration += 1
+        let generation = openGeneration
         undoManager?.removeAllActions(withTarget: self)
         selectionText = ""; selectionRegions = []
         source = record.originalURL
         binding = nil; items = []
         currentPage = max(1, min(record.pageCount, currentPage))
         guard let store else { return }
-        do {
-            let hash = try DocumentRepository.sha256(record.originalURL)
-            if hash != record.inputSHA256 { throw BridgeError.message("原文校验值发生变化，已停止载入批注。") }
-            let binding = AnnotationBinding(documentID: record.id, sourceSHA256: hash)
-            let loaded = try store.load(for: binding)
-            self.binding = binding; items = loaded
-        } catch { errorMessage = error.localizedDescription }
+        let originalURL = record.originalURL
+        let expectedHash = record.inputSHA256
+        let documentID = record.id
+        Task.detached(priority: .userInitiated) {
+            let outcome: Result<(AnnotationBinding, [ReadingAnnotation]), Error> = Result {
+                let hash = try DocumentRepository.verifiedSHA256(originalURL)
+                if hash != expectedHash { throw BridgeError.message("原文校验值发生变化，已停止载入批注。") }
+                let binding = AnnotationBinding(documentID: documentID, sourceSHA256: hash)
+                let loaded = try store.load(for: binding)
+                return (binding, loaded)
+            }
+            await MainActor.run { [weak self] in
+                guard let self, self.openGeneration == generation, self.source == originalURL else { return }
+                switch outcome {
+                case .success(let (binding, loaded)):
+                    self.binding = binding
+                    self.items = loaded
+                    self.render()
+                case .failure(let error):
+                    self.errorMessage = error.localizedDescription
+                }
+            }
+        }
         // The reader document may still be from the previous selection. Registration
         // will apply overlays only after PDFReaderView opens the matching URL.
     }
     /// Nothing is selected: a pending undo must not reach the closed document.
     func close() {
+        openGeneration += 1
         lastDocumentKey = ""; document = nil; source = nil; binding = nil; items = []
         selectionText = ""; selectionRegions = []
         undoManager?.removeAllActions(withTarget: self)
@@ -160,13 +182,26 @@ final class ReaderWorkspace: ObservableObject {
     }
     func exportAnnotatedPDF() { export(isPDF: true) }
     func exportNotes() { export(isPDF: false) }
+    func copyNotesMarkdown() -> Bool {
+        guard let store, let record = document, let binding else { return false }
+        let text = store.markdown(title: record.name, binding: binding, annotations: items)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        return true
+    }
 
     @discardableResult private func save(_ list: [ReadingAnnotation], action: String) -> Bool {
         guard let store, let binding, let source else { return false }
         let previous = items
         do {
             try store.save(list, for: binding, sourceURL: source)
-            items = list; render()
+            items = list
+            let prevVisual = previous.filter { $0.kind != .bookmark }
+            let nextVisual = list.filter { $0.kind != .bookmark }
+            if prevVisual != nextVisual {
+                let affected = Set(prevVisual.map(\.page)).union(nextVisual.map(\.page))
+                render(changedPages: affected)
+            }
         } catch { errorMessage = error.localizedDescription; return false }
         // Undo saves the exact previous list, which in turn registers the redo.
         // Switching documents clears these; the binding check keeps a stale one inert.
@@ -176,13 +211,22 @@ final class ReaderWorkspace: ObservableObject {
         undoManager?.setActionName(action)
         return true
     }
-    private func render() {
+    private func render(changedPages: Set<Int>? = nil) {
         guard let reader, reader.url == source, let pdf = reader.view?.document,
               reader.pdf === pdf, binding != nil else { return }
         do {
             try PDFAnnotationRenderer.apply(items, to: pdf, forDisplay: true)
-            for index in 0..<pdf.pageCount {
-                if let page = pdf.page(at: index) { reader.view?.annotationsChanged(on: page) }
+            if let changedPages {
+                for number in changedPages where number >= 1 && number <= pdf.pageCount {
+                    if let page = pdf.page(at: number - 1) { reader.view?.annotationsChanged(on: page) }
+                }
+            } else {
+                let annotatedPages = Set(items.filter { $0.kind != .bookmark }.map(\.page))
+                if !annotatedPages.isEmpty {
+                    for number in annotatedPages where number >= 1 && number <= pdf.pageCount {
+                        if let page = pdf.page(at: number - 1) { reader.view?.annotationsChanged(on: page) }
+                    }
+                }
             }
             reader.view?.needsDisplay = true
         }

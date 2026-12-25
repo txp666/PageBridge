@@ -14,6 +14,7 @@ struct CacheSettingsView: View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
                 Text("组件与缓存").font(.title2.weight(.semibold))
+                if loading { ProgressView().controlSize(.small) }
                 Spacer()
                 if let root = model.libraryDataRoot {
                     Button("打开存储目录") { NSWorkspace.shared.open(root) }
@@ -21,45 +22,47 @@ struct CacheSettingsView: View {
                 Button("刷新") { Task { await refresh() } }
                     .disabled(loading || model.isClearingCache || model.minerUUpdateRunner != nil)
             }
-            if loading && usage.isEmpty {
-                ProgressView("正在统计本地文件…").frame(maxWidth: .infinity, minHeight: 230)
-            } else {
-                Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 11) {
-                    ForEach(CacheCategory.allCases) { category in
-                        GridRow {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(category.title).fontWeight(.medium)
-                                Text(category.detail).font(.caption).foregroundStyle(.secondary)
-                            }
-                            let item = usage[category]
-                            Text(category == .minerU && item == nil ? "未安装" : sizeLabel(item?.bytes ?? 0))
-                                .monospacedDigit().gridColumnAlignment(.trailing)
-                            HStack(spacing: 6) {
-                                Button {
-                                    if let locations = item?.locations { NSWorkspace.shared.activateFileViewerSelecting(locations) }
-                                } label: { Image(systemName: "folder") }
-                                .help("在 Finder 中显示\(category.title)")
-                                .accessibilityLabel("在 Finder 中显示\(category.title)")
-                                .disabled(item?.locations.isEmpty != false)
-                                if category == .minerU {
-                                    Button(item == nil ? "安装模型" : "更新模型") {
-                                        Task {
-                                            do { notice = try await model.updateMinerUModels() }
-                                            catch { notice = error.localizedDescription }
-                                            await refresh()
-                                        }
-                                    }
-                                    .disabled(loading || !model.engineReady || model.isWorkerBusy || model.isClearingCache)
-                                } else if category.canClear {
-                                    Button(category.action) { confirmation = category }
-                                        .disabled(loading || model.isWorkerBusy || model.isClearingCache || item?.locations.isEmpty != false)
-                                }
-                            }.fixedSize()
+            Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 11) {
+                ForEach(CacheCategory.allCases) { category in
+                    GridRow {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(category.title).fontWeight(.medium)
+                            Text(category.detail).font(.caption).foregroundStyle(.secondary)
                         }
+                        let item = usage[category]
+                        Text(loading && usage.isEmpty ? "统计中…" : (category == .minerU && item == nil ? "未安装" : sizeLabel(item?.bytes ?? 0)))
+                            .monospacedDigit().foregroundStyle(loading && usage.isEmpty ? .secondary : .primary)
+                            .gridColumnAlignment(.trailing)
+                        HStack(spacing: 6) {
+                            Button {
+                                if let locations = item?.locations { NSWorkspace.shared.activateFileViewerSelecting(locations) }
+                            } label: { Image(systemName: "folder") }
+                            .help("在 Finder 中显示\(category.title)")
+                            .accessibilityLabel("在 Finder 中显示\(category.title)")
+                            .disabled(item?.locations.isEmpty != false)
+                            if category == .minerU {
+                                Button(item == nil ? "安装模型" : "更新模型") {
+                                    Task {
+                                        do { notice = try await model.updateMinerUModels() }
+                                        catch { notice = error.localizedDescription }
+                                        await refresh()
+                                    }
+                                }
+                                .disabled(loading || !model.engineReady || model.isWorkerBusy || model.isClearingCache)
+                            } else if category.canClear {
+                                Button(category.action) { confirmation = category }
+                                    .disabled(loading || model.isWorkerBusy || model.isClearingCache || item?.locations.isEmpty != false)
+                            }
+                        }.fixedSize()
                     }
                 }
             }
             Divider()
+            HStack {
+                Text(RuntimeIdentity.current().compactLine)
+                    .font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
+                Spacer()
+            }
             HStack {
                 if let update = model.minerUUpdateRunner {
                     ProgressView().controlSize(.small)

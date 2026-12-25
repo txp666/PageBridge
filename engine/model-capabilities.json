@@ -1,0 +1,123 @@
+{
+  "schemaVersion": 1,
+  "reasoningLevels": ["none", "low", "medium", "high", "xhigh", "max"],
+  "providers": [
+    {
+      "id": "deepSeek",
+      "kind": "openai",
+      "title": "DeepSeek",
+      "baseURL": "https://api.deepseek.com",
+      "acceptedBaseURLs": ["https://api.deepseek.com", "https://api.deepseek.com/v1"],
+      "defaultConcurrency": 2,
+      "tokenLimitKey": "max_tokens",
+      "setupHint": "服务地址已配置，选择模型并粘贴 API Key 即可。",
+      "suggestedModels": ["deepseek-flash", "deepseek-v4-pro"],
+      "modelsQueryParams": {},
+      "nonChatModelSubstrings": [],
+      "defaultExtraBody": {"thinking": {"type": "disabled"}},
+      "unknownModelReasoning": {"mode": "none", "levels": [], "defaultEffort": null},
+      "models": {}
+    },
+    {
+      "id": "alibaba",
+      "kind": "openai",
+      "title": "阿里云百炼（北京）",
+      "baseURL": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+      "acceptedBaseURLs": ["https://dashscope.aliyuncs.com/compatible-mode/v1"],
+      "defaultConcurrency": 2,
+      "tokenLimitKey": "max_tokens",
+      "setupHint": "使用北京地域的 API Key；其他地域或专属地址可选“自定义 API”。",
+      "suggestedModels": ["qwen-plus", "qwen-flash"],
+      "modelsQueryParams": {},
+      "nonChatModelSubstrings": [],
+      "defaultExtraBody": {},
+      "unknownModelReasoning": {"mode": "none", "levels": [], "defaultEffort": null},
+      "models": {
+        "qwen-plus": {"extraBody": {"enable_thinking": false}},
+        "qwen-flash": {"extraBody": {"enable_thinking": false}}
+      }
+    },
+    {
+      "id": "siliconFlow",
+      "kind": "openai",
+      "title": "硅基流动（中国站）",
+      "baseURL": "https://api.siliconflow.cn/v1",
+      "acceptedBaseURLs": ["https://api.siliconflow.cn/v1"],
+      "defaultConcurrency": 2,
+      "tokenLimitKey": "max_tokens",
+      "setupHint": "使用中国站 API Key；国际站可选“自定义 API”。",
+      "suggestedModels": ["deepseek-ai/DeepSeek-V4-Flash"],
+      "modelsQueryParams": {"sub_type": "chat"},
+      "nonChatModelSubstrings": [],
+      "defaultExtraBody": {},
+      "unknownModelReasoning": {"mode": "none", "levels": [], "defaultEffort": null},
+      "models": {
+        "deepseek-ai/DeepSeek-V4-Flash": {"extraBody": {"enable_thinking": false}}
+      }
+    },
+    {
+      "id": "openAI",
+      "kind": "openai",
+      "title": "OpenAI",
+      "baseURL": "https://api.openai.com/v1",
+      "acceptedBaseURLs": ["https://api.openai.com/v1"],
+      "defaultConcurrency": 2,
+      "tokenLimitKey": "max_completion_tokens",
+      "setupHint": "服务地址已配置，选择模型并粘贴 API Key 即可。",
+      "suggestedModels": ["gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.3-astra"],
+      "modelsQueryParams": {},
+      "nonChatModelSubstrings": [
+        "embedding", "rerank", "tts", "whisper", "transcrib", "audio", "realtime",
+        "image", "dall-e", "sora", "moderation", "babbage", "davinci", "-search"
+      ],
+      "defaultExtraBody": {},
+      "unknownModelReasoning": {
+        "mode": "optional",
+        "levels": ["none", "low", "medium", "high", "xhigh", "max"],
+        "defaultEffort": null
+      },
+      "models": {
+        "gpt-6.3-astra": {"reasoning": {"mode": "required", "levels": ["low", "medium", "high", "xhigh", "max"], "defaultEffort": "low"}},
+        "gpt-6.2-astra": {"reasoning": {"mode": "required", "levels": ["low", "medium", "high", "xhigh", "max"], "defaultEffort": "low"}},
+        "gpt-6.2-sol":   {"reasoning": {"mode": "required", "levels": ["low", "medium", "high", "xhigh", "max"], "defaultEffort": "low"}},
+        "gpt-6.1-sol":   {"reasoning": {"mode": "required", "levels": ["low", "medium", "high", "xhigh", "max"], "defaultEffort": "low"}},
+        "gpt-6-astra":   {"reasoning": {"mode": "required", "levels": ["low", "medium", "high", "xhigh", "max"], "defaultEffort": "low"}},
+        "gpt-6.1-terra": {"reasoning": {"mode": "optional", "levels": ["none", "low", "medium", "high", "xhigh", "max"], "defaultEffort": "none"}},
+        "gpt-6-sol":     {"reasoning": {"mode": "optional", "levels": ["none", "low", "medium", "high", "xhigh", "max"], "defaultEffort": "none"}},
+        "gpt-6-luna":    {"reasoning": {"mode": "optional", "levels": ["none", "low", "medium", "high", "xhigh", "max"], "defaultEffort": "none"}}
+      }
+    },
+    {
+      "id": "ollama",
+      "kind": "ollama",
+      "title": "Ollama · 本机",
+      "baseURL": "http://127.0.0.1:11434",
+      "acceptedBaseURLs": [],
+      "defaultConcurrency": 1,
+      "tokenLimitKey": "max_tokens",
+      "setupHint": "启动本机 Ollama 后，点击“获取模型”选择已下载的模型。",
+      "suggestedModels": ["qwen3.5:35b-a3b-int4"],
+      "modelsQueryParams": {},
+      "nonChatModelSubstrings": [],
+      "defaultExtraBody": {},
+      "unknownModelReasoning": {"mode": "none", "levels": [], "defaultEffort": null},
+      "models": {}
+    },
+    {
+      "id": "custom",
+      "kind": "openai",
+      "title": "自定义 API",
+      "baseURL": "https://api.example.com/v1",
+      "acceptedBaseURLs": [],
+      "defaultConcurrency": 2,
+      "tokenLimitKey": "max_tokens",
+      "setupHint": "连接支持 OpenAI Chat Completions 的服务。",
+      "suggestedModels": [],
+      "modelsQueryParams": {},
+      "nonChatModelSubstrings": [],
+      "defaultExtraBody": {},
+      "unknownModelReasoning": {"mode": "none", "levels": [], "defaultEffort": null},
+      "models": {}
+    }
+  ]
+}

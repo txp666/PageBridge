@@ -138,6 +138,69 @@ class GlossaryStore:
         chosen = set(identifiers or ())
         return "\n".join(g["text"] for g in self.builtin + self.user if g["id"] in chosen)
 
+    def compile_for_text(self, identifiers, document_text="", max_chars=100_000, max_entries=5_000):
+        """Deduplicate with user-wins semantics and pack by 4-tier priority within engine limits."""
+        chosen = set(identifiers or ())
+        dedup = {}
+        order = 0
+        for is_user, group in ((False, self.builtin), (True, self.user)):
+            for item in group:
+                if item["id"] not in chosen:
+                    continue
+                for _, source, target in entries(item["text"]):
+                    key = source.casefold()
+                    dedup[key] = (source, target, is_user, order)
+                    order += 1
+        lowered_doc = (document_text or "").casefold()
+
+        def occurs(source):
+            if not lowered_doc:
+                return False
+            probe = source[:-1].casefold() if len(source) > 3 and source.lower().endswith(("y", "ics")) else source.casefold()
+            return probe in lowered_doc
+
+        ranked = []
+        for source, target, is_user, idx in dedup.values():
+            matched = occurs(source)
+            tier = 0 if (is_user and matched) else 1 if matched else 2 if is_user else 3
+            ranked.append((tier, idx, source, target, is_user, matched))
+        ranked.sort(key=lambda row: (row[0], row[1]))
+
+        kept = []
+        used_chars = 0
+        matched_count = 0
+        dropped_user = 0
+        dropped_builtin = 0
+        for _, idx, source, target, is_user, matched in ranked:
+            line = f"{source}\t{target}" if (target and ("=" in source or "→" in source)) else (f"{source} = {target}" if target else source)
+            needed = len(line) + (1 if kept else 0)
+            if len(kept) < max_entries and used_chars + needed <= max_chars:
+                kept.append((is_user, idx, line))
+                used_chars += needed
+                if matched:
+                    matched_count += 1
+            elif is_user:
+                dropped_user += 1
+            else:
+                dropped_builtin += 1
+
+        # Emit built-ins before user lines so engine parse order matches user-wins semantics.
+        kept.sort(key=lambda row: (1 if row[0] else 0, row[1]))
+        warning = None
+        if dropped_user > 0:
+            warning = f"术语超出单次上限（已优先保留命中词条共 {len(kept)} 条，仍有 {dropped_user} 条自定义术语未附带）。"
+        elif dropped_builtin > 0:
+            warning = f"已优先保留文档相关及自定义术语共 {len(kept)} 条（自动精简 {dropped_builtin} 条未出现的内置术语）。"
+        return dict(
+            text="\n".join(row[2] for row in kept),
+            total_entries=len(dedup),
+            included_entries=len(kept),
+            matched_entries=matched_count,
+            dropped_user_entries=dropped_user,
+            dropped_builtin_entries=dropped_builtin,
+            warning=warning,
+        )
+
     def expansion_terms(self, question, limit=20):
         """Source terms whose rendering appears in a question asked in the target language."""
         lowered, terms = (question or "").lower(), []

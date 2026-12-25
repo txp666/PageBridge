@@ -74,12 +74,33 @@ public enum PaperAssistantContextBuilder {
         let n = pdf.pageCount
         var order = mode == .currentPage ? [currentPage] : [currentPage, 1, 2] + Array(max(1, n - 7)...n)
         if mode == .paper { order += Array(1...n) }
+        var loadedReading: StructuredReadingDocument? = nil
+        var attemptedReadingLoad = false
+        func readingFallbackText(for pageNumber: Int) -> String {
+            if !attemptedReadingLoad {
+                attemptedReadingLoad = true
+                if let url = document.readingURL {
+                    loadedReading = try? StructuredReadingDocument.load(url, for: document)
+                }
+            }
+            guard let readingPage = loadedReading?.page(pageNumber) else { return "" }
+            return readingPage.blocks
+                .filter { $0.sourceType != "page_number" }
+                .compactMap { block -> String? in
+                    let src = block.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return src.isEmpty ? nil : src
+                }
+                .joined(separator: "\n")
+        }
         var seen = Set<Int>(), pages: [Int: String] = [:], scanned: [Int] = [], remaining = PaperAssistantLimits.extractedCharacters
         for page in order where (1...n).contains(page) && seen.insert(page).inserted {
             try Task.checkCancellation()
             if scanned.count >= PaperAssistantLimits.extractedPages || remaining <= 0 { break }
             scanned.append(page)
-            let raw = pdf.page(at: page - 1)?.string ?? ""
+            var raw = pdf.page(at: page - 1)?.string ?? ""
+            if raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                raw = readingFallbackText(for: page)
+            }
             let text = String(raw.prefix(min(12_000, remaining)))
             pages[page] = text; remaining -= text.count
         }

@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import PDFKit
 
 /// The attachment is a crop of the original equation, not reconstructed LaTeX.
@@ -29,6 +30,53 @@ public enum StructuredReadingMathImages {
 }
 
 public enum StructuredReadingPageGeometry {
+    private struct PageSizeEntry {
+        let size: Int64
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let inode: UInt64
+        let pageSizes: [CGSize]
+    }
+    private static let sizeCacheLock = NSLock()
+    private static var sizeCache: [String: PageSizeEntry] = [:]
+    private static var sizeCacheOrder: [String] = []
+
+    public static func cachedPageSizes(for url: URL, document: PDFDocument? = nil) -> [CGSize] {
+        let key = url.resolvingSymlinksInPath().standardizedFileURL.path
+        var st = stat()
+        let hasStat = stat(key, &st) == 0
+        if hasStat {
+            sizeCacheLock.lock()
+            if let entry = sizeCache[key], entry.size == Int64(st.st_size),
+               entry.mtimeSec == st.st_mtimespec.tv_sec, entry.mtimeNsec == st.st_mtimespec.tv_nsec,
+               entry.inode == UInt64(st.st_ino) {
+                sizeCacheLock.unlock()
+                return entry.pageSizes
+            }
+            sizeCacheLock.unlock()
+        }
+        guard let pdf = document ?? PDFDocument(url: url) else { return [] }
+        var complete = true
+        let sizes: [CGSize] = (0..<pdf.pageCount).map { index in
+            if let page = pdf.page(at: index) { return Self.displayedCropSize(of: page) }
+            complete = false
+            return CGSize(width: 612, height: 792)
+        }
+        if hasStat, complete, !sizes.isEmpty, sizes.count == pdf.pageCount {
+            sizeCacheLock.lock()
+            sizeCache[key] = PageSizeEntry(size: Int64(st.st_size), mtimeSec: st.st_mtimespec.tv_sec,
+                                           mtimeNsec: st.st_mtimespec.tv_nsec, inode: UInt64(st.st_ino), pageSizes: sizes)
+            sizeCacheOrder.removeAll { $0 == key }
+            sizeCacheOrder.append(key)
+            while sizeCacheOrder.count > 64 {
+                let evicted = sizeCacheOrder.removeFirst()
+                sizeCache.removeValue(forKey: evicted)
+            }
+            sizeCacheLock.unlock()
+        }
+        return sizes
+    }
+
     public static func displayedCropSize(of page: PDFPage) -> CGSize {
         let size = page.bounds(for: .cropBox).size
         return page.rotation % 180 == 0 ? size : CGSize(width: size.height, height: size.width)
@@ -124,10 +172,42 @@ public final class StructuredReadingTextLayout {
         guard fits(small) else { return StructuredReadingTextLayout(copying: small, overflows: true) }
         var low = minimum, high = maximum, best = small
         for _ in 0..<8 {
+            if high - low <= 0.25 { break }
             let mid = (low + high) / 2, candidate = layout(mid)
             if fits(candidate) { low = mid; best = candidate } else { high = mid }
         }
         return best
+    }
+
+    @MainActor
+    private static let layoutCache: NSCache<NSString, StructuredReadingTextLayout> = {
+        let cache = NSCache<NSString, StructuredReadingTextLayout>()
+        cache.countLimit = 2048
+        cache.totalCostLimit = 48 * 1024 * 1024
+        return cache
+    }()
+
+    @MainActor
+    public static func cachedFit(cacheKey: String, text: String, in bounds: CGSize, preferredFontSize: CGFloat, heading: Bool,
+                                 backgroundColor: [Double]? = nil, foregroundColor: [Double]? = nil, template: String? = nil,
+                                 inlineImages: [String: StructuredReadingInlineImage] = [:],
+                                 referenceFontSize: CGFloat? = nil, minimumFontSize: CGFloat = 8,
+                                 firstLineIndent: CGFloat = 0, sourceBold: Bool? = nil,
+                                 alignment: StructuredReadingCellLayout.Alignment? = nil) -> StructuredReadingTextLayout {
+        let key = cacheKey as NSString
+        if let cached = layoutCache.object(forKey: key) { return cached }
+        let fitted = fit(text: text, in: bounds, preferredFontSize: preferredFontSize, heading: heading,
+                         backgroundColor: backgroundColor, foregroundColor: foregroundColor, template: template,
+                         inlineImages: inlineImages, referenceFontSize: referenceFontSize, minimumFontSize: minimumFontSize,
+                         firstLineIndent: firstLineIndent, sourceBold: sourceBold, alignment: alignment)
+        let imageCost = inlineImages.values.reduce(0) { total, item in
+            let cg = item.image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+            let bytes = cg.map { $0.width * $0.height * 4 } ?? Int(item.size.width * item.size.height * 4)
+            return total + max(0, bytes)
+        }
+        let cost = max(256, text.utf16.count * 4 + imageCost)
+        layoutCache.setObject(fitted, forKey: key, cost: cost)
+        return fitted
     }
 
     private static func richText(text: String, template: String?, images: [String: StructuredReadingInlineImage],
@@ -172,5 +252,28 @@ public final class StructuredReadingTextLayout {
         NSBezierPath(rect: rect).addClip()
         manager.drawGlyphs(forGlyphRange: manager.glyphRange(for: container), at: rect.origin)
         NSGraphicsContext.restoreGraphicsState()
+    }
+
+    /// Returns character-accurate highlight rects for case/diacritic-insensitive matches of `query` in `rect`.
+    public func highlightRects(for query: String, in rect: CGRect) -> [CGRect] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let source = storage.string as NSString
+        guard source.length > 0 else { return [] }
+        var rects: [CGRect] = []
+        var searchRange = NSRange(location: 0, length: source.length)
+        while searchRange.length > 0, rects.count < 64 {
+            let found = source.range(of: trimmed, options: [.caseInsensitive, .diacriticInsensitive], range: searchRange)
+            guard found.location != NSNotFound, found.length > 0 else { break }
+            let glyphRange = manager.glyphRange(forCharacterRange: found, actualCharacterRange: nil)
+            if glyphRange.length > 0 {
+                let local = manager.boundingRect(forGlyphRange: glyphRange, in: container)
+                let moved = local.offsetBy(dx: rect.minX, dy: rect.minY).intersection(rect)
+                if !moved.isNull && !moved.isEmpty { rects.append(moved) }
+            }
+            let next = NSMaxRange(found)
+            searchRange = NSRange(location: next, length: source.length - next)
+        }
+        return rects
     }
 }

@@ -1,6 +1,7 @@
 """Windows desktop library. No access to the native macOS application's data."""
 from __future__ import annotations
 
+from collections import OrderedDict
 import copy
 import hashlib
 import json
@@ -19,9 +20,35 @@ class AppError(ValueError):
     pass
 
 
+_SHA256_CACHE: OrderedDict[Path, tuple[tuple[int, int], str]] = OrderedDict()
+
+
 def sha256(path):
     with Path(path).open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def verified_sha256(path):
+    """Cached SHA-256 for read-only hot paths, keyed on resolved path + stat."""
+    target = Path(path).absolute()
+    try:
+        if not target.is_symlink() and (not hasattr(target, "is_junction") or not target.is_junction()):
+            resolved = target.resolve()
+            if resolved.is_file():
+                stat = resolved.stat()
+                stamp = (stat.st_mtime_ns, stat.st_size)
+                cached = _SHA256_CACHE.get(resolved)
+                if cached is not None and cached[0] == stamp:
+                    _SHA256_CACHE.move_to_end(resolved)
+                    return cached[1]
+                digest = sha256(resolved)
+                _SHA256_CACHE[resolved] = (stamp, digest)
+                while len(_SHA256_CACHE) > 256:
+                    _SHA256_CACHE.popitem(last=False)
+                return digest
+    except OSError:
+        pass
+    return sha256(path)
 
 
 def atomic_json(path, value):
@@ -53,7 +80,7 @@ def atomic_file(target, write):
 def checked_pdf(path):
     try:
         with pymupdf.open(path) as document:
-            if not document.is_pdf or document.is_encrypted or document.needs_pass or document.page_count < 1:
+            if not document.is_pdf or document.needs_pass or document.page_count < 1:
                 raise AppError("请选择未加密且至少有一页的 PDF。")
             return document.page_count
     except AppError:
@@ -165,10 +192,13 @@ class DocumentStore:
         Page.rect includes crop and rotation, matching the raster preview. The
         reader can allocate every page's space before rendering visible pages.
         """
-        source = self.get(document_id)["input_path"]
+        return self.page_info_for_path(self.get(document_id)["input_path"])
+
+    @staticmethod
+    def page_info_for_path(source):
         try:
             with pymupdf.open(source) as pdf:
-                if not pdf.is_pdf or pdf.needs_pass or pdf.is_encrypted or pdf.page_count < 1:
+                if not pdf.is_pdf or pdf.needs_pass or pdf.page_count < 1:
                     raise AppError("无法读取 PDF 页面信息。")
                 pages = []
                 for number in range(pdf.page_count):
@@ -325,7 +355,14 @@ class DocumentStore:
         moved = False
         try:
             for name, (source, _) in files.items():
-                shutil.copyfile(source, temporary / name)
+                target = temporary / name
+                if name.endswith(".png"):
+                    try:
+                        os.link(source, target)
+                    except OSError:
+                        shutil.copyfile(source, target)
+                else:
+                    shutil.copyfile(source, target)
             if (any(sha256(temporary / name) != digest for name, (_, digest) in files.items())
                     or sha256(doc["input_path"]) != doc["input_sha256"]):
                 raise AppError("提交期间文件发生变化，旧译文未被覆盖。")

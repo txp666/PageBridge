@@ -17,7 +17,15 @@ from urllib.parse import urlsplit, urlunsplit
 from urllib.request import proxy_bypass
 
 import glossary
-from service_options import LOOPBACK_HOSTS, ServiceOptionError, openai_reasoning_effort, proxy_settings
+from service_options import (
+    LOOPBACK_HOSTS,
+    ServiceOptionError,
+    openai_reasoning_effort,
+    provider_endpoints,
+    provider_extra_body,
+    proxy_settings,
+    token_limit_key_for_provider,
+)
 
 PROTOCOL_VERSION = 1
 MAX_REQUEST_BYTES = 1_048_576
@@ -121,16 +129,26 @@ def require_text(data, key, limit=256):
     return value.strip()
 
 
-PROVIDER_ENDPOINTS = {
-    "deepSeek": ("https://api.deepseek.com", "https://api.deepseek.com/v1"),
-    "alibaba": ("https://dashscope.aliyuncs.com/compatible-mode/v1",),
-    "siliconFlow": ("https://api.siliconflow.cn/v1",),
-    "openAI": ("https://api.openai.com/v1",),
-}
+PROVIDER_ENDPOINTS = provider_endpoints()
 
 
 def token_limit_key(service):
-    return "max_completion_tokens" if service.get("provider") == "openAI" else "max_tokens"
+    return token_limit_key_for_provider(service.get("provider", "custom"))
+
+
+def user_agent():
+    version = "0.8.0"
+    for candidate in (Path(__file__).resolve().parent.parent / "VERSION.json",
+                      Path(__file__).resolve().parent / "VERSION.json"):
+        try:
+            data = json.loads(candidate.read_text(encoding="utf-8"))
+            if isinstance(data.get("version"), str) and data["version"]:
+                version = data["version"]
+                break
+        except (OSError, ValueError, TypeError):
+            pass
+    platform_name = "Windows" if sys.platform == "win32" else "macOS" if sys.platform == "darwin" else sys.platform
+    return f"PageBridge/{version} ({platform_name})"
 
 
 def model_client(service):
@@ -142,7 +160,8 @@ def model_client(service):
     # HTTPX reads the system proxy addresses but misses Windows registry exclusions.
     use_system = mode == "system" and not local and not proxy_bypass(endpoint.netloc)
     return httpx.AsyncClient(timeout=service["timeoutSeconds"], follow_redirects=False,
-                             trust_env=use_system, proxy=proxy or None)
+                             trust_env=use_system, proxy=proxy or None,
+                             headers={"User-Agent": user_agent()})
 
 
 def provider_request_options(service, *, probe=False):
@@ -165,12 +184,7 @@ def provider_request_options(service, *, probe=False):
             # A pathological paragraph must stop rather than consume the
             # model's entire context window. A length finish fails that block.
             result["max_tokens"] = 8192
-    if provider == "deepSeek":
-        result["thinking"] = {"type": "disabled"}
-    elif provider == "alibaba" and model in ("qwen-plus", "qwen-flash"):
-        result["enable_thinking"] = False
-    if provider == "siliconFlow" and model == "deepseek-ai/DeepSeek-V4-Flash":
-        result["enable_thinking"] = False
+    result.update(provider_extra_body(provider, model))
     return result
 
 
@@ -267,8 +281,16 @@ def parse_request(raw):
         if not path.is_absolute():
             raise WorkerError(f"{key} 必须是绝对路径。")
         request[key] = str(path.resolve())
-    if request["action"] == "export_reading" and request.get("kind") not in ("translated", "bilingual"):
-        raise WorkerError("不支持此导出形式。")
+    if request["action"] == "export_reading":
+        if request.get("kind") not in ("translated", "bilingual", "bilingual_side_by_side", "markdown_translated", "markdown_bilingual"):
+            raise WorkerError("不支持此导出形式。")
+        if "documentTitle" in request and request["documentTitle"] is not None:
+            if not isinstance(request["documentTitle"], str) or len(request["documentTitle"]) > 500:
+                raise WorkerError("导出标题格式无效。")
+        if "notes" in request and request["notes"] is not None:
+            notes = request["notes"]
+            if not isinstance(notes, list) or len(notes) > 5000 or any(not isinstance(item, dict) for item in notes):
+                raise WorkerError("阅读笔记格式无效。")
     if request["action"] == "suggest_terms":
         for key, default in (("sourceLanguage", "en"), ("targetLanguage", "zh")):
             request.setdefault(key, default)
@@ -299,19 +321,29 @@ def parse_request(raw):
         if pages is not None and (not isinstance(pages, str) or len(pages) > 2048):
             raise WorkerError("页码范围格式无效。")
         retry = request.get("retryBlockIds")
+        retry_pages = request.get("retryPages")
         retry_terms = request.get("retryTerms")
         append = request.get("appendPages")
         reading_path = request.get("readingPath")
-        if append is not None and (append is not True or pages is None or retry is not None or retry_terms is not None):
+        if append is not None and (append is not True or pages is None or retry is not None or retry_pages is not None or retry_terms is not None):
             raise WorkerError("追加翻译需要指定页码。")
-        if retry_terms is not None and (retry is not None or not isinstance(retry_terms, list) or not 1 <= len(retry_terms) <= 200
+        if retry_terms is not None and (retry is not None or retry_pages is not None or not isinstance(retry_terms, list) or not 1 <= len(retry_terms) <= 200
                                         or any(not isinstance(t, str) or not t.strip() or len(t) > 200 for t in retry_terms)):
             raise WorkerError("请提供有效的重译术语。")
-        if retry is not None or retry_terms is not None or append or reading_path is not None:
-            if retry_terms is None and not append and (
+        if retry_pages is not None:
+            from structured_reading import MAX_TRANSLATION_PAGES
+            if (not isinstance(retry_pages, list) or not 1 <= len(retry_pages) <= MAX_TRANSLATION_PAGES
+                    or any(type(p) is not int or p < 0 for p in retry_pages)
+                    or len(set(retry_pages)) != len(retry_pages)):
+                raise WorkerError("请选择有效的重解析页码。")
+            request["retryPages"] = sorted(retry_pages)
+        if retry is not None or retry_pages is not None or retry_terms is not None or append or reading_path is not None:
+            if retry is not None and (
                     not isinstance(retry, list) or not 1 <= len(retry) <= 1000
                     or any(not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", value) for value in retry)
                     or len(set(retry)) != len(retry)):
+                raise WorkerError("请选择有效的译文块重试。")
+            if retry is None and retry_pages is None and retry_terms is None and not append:
                 raise WorkerError("请选择有效的译文块重试。")
             path = Path(require_text(request, "readingPath", 8192)).expanduser()
             if not path.is_absolute():

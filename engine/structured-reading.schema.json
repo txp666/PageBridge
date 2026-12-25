@@ -117,6 +117,9 @@
           "error": {
             "type": "string"
           },
+          "parseFailed": {
+            "type": "boolean"
+          },
           "decorations": {
             "description": "Optional native PDF strokes and fill boundaries, in the same top-left PDF-point coordinates as blocks. Restore source pixels after translation overlays; never fill their interiors.",
             "type": "array",
@@ -209,6 +212,10 @@
                 "reviewed": {
                   "type": "boolean",
                   "description": "Whether this model translation completed the page-context review. Absent on older drafts and blocks without a model result."
+                },
+                "editedByUser": {
+                  "type": "boolean",
+                  "description": "True when the user manually edited this block's translation."
                 },
                 "firstLineIndent": {
                   "type": "number",

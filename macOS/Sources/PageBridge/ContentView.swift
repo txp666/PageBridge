@@ -1,4 +1,5 @@
 import AppKit
+import PDFKit
 import PageBridgeCore
 import SwiftUI
 
@@ -11,7 +12,9 @@ struct ContentView: View {
     @AppStorage("PageBridge.showPageNavigation") private var showsNavigation = true
     @AppStorage("PageBridge.assistantServiceID") private var assistantServiceID = ""
     @State private var inspector: ReaderInspector?
+    @State private var assistantSnippetRequest: (id: UUID, page: Int, text: String)? = nil
     @State private var pageNavigation = PDFPageNavigation()
+    @State private var translatedNavigation = PDFPageNavigation()
     @State private var independentTranslatedPage = 1
     @State private var isDropTargeted = false
     @State private var showsSearchResults = false
@@ -32,13 +35,19 @@ struct ContentView: View {
                            onShowLiteratureSearch: { showsLiteratureSearch = true })
                 .navigationSplitViewColumnWidth(min: 220, ideal: 252, max: 320)
         } detail: {
-            Group {
+            ZStack {
+                Group {
+                    if let document = model.selectedDocument {
+                        reader(document)
+                    } else {
+                        emptyLibrary
+                    }
+                }
+                .opacity(model.settingsPresented ? 0 : 1)
+                .allowsHitTesting(!model.settingsPresented)
+                .accessibilityHidden(model.settingsPresented)
                 if model.settingsPresented {
                     ServiceSettingsView(model: model)
-                } else if let document = model.selectedDocument {
-                    reader(document)
-                } else {
-                    emptyLibrary
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -73,12 +82,22 @@ struct ContentView: View {
         } message: { Text(model.errorMessage ?? "") }
         .onAppear {
             openReadingWorkspace()
-            workspace.onAddTerm = { [weak model] text in model?.addTermRequest = .init(source: text) }
+            let appModel = model
+            workspace.onAddTerm = { [weak appModel] text in appModel?.addTermRequest = .init(source: text) }
+            workspace.onAskAssistant = { text in
+                assistantSnippetRequest = (UUID(), workspace.currentPage, text)
+                inspector = .assistant
+            }
+        }
+        .onChange(of: workspace.selectionText) { _, value in
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            model.activeSelectionText = trimmed.count <= 200 ? trimmed : ""
         }
         .onChange(of: undoManager, initial: true) { _, value in workspace.undoManager = value }
         .onChange(of: model.selectedID) { _, _ in
             scrollSynchronizer.reset()
             pageNavigation = PDFPageNavigation(page: model.page)
+            translatedNavigation = PDFPageNavigation(page: model.page)
             independentTranslatedPage = model.page
             showsSearchResults = false
             openReadingWorkspace()
@@ -92,10 +111,26 @@ struct ContentView: View {
         }
         .onChange(of: model.readingMode) { _, mode in
             if mode != .dual { workspace.clearSelection() }
+            if model.searchPresented && !model.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                model.search()
+            }
+        }
+        .onChange(of: model.searchQuery) { _, _ in
+            if model.searchPresented { model.search(debounced: true) }
+        }
+        .onChange(of: model.searchScope) { _, _ in
+            if model.searchPresented { model.search() }
+        }
+        .onChange(of: model.searchStepCommand.revision) { _, _ in
+            if let hit = model.stepSearchHit(model.searchStepCommand.delta) {
+                revealSearchHit(hit)
+            }
         }
         .onChange(of: model.page) { _, value in workspace.currentPage = value }
-        .onChange(of: model.searchHits.count) { _, count in
-            if model.searchPresented && count > 0 { showsSearchResults = true }
+        .onChange(of: model.searchResultRevision) { _, _ in
+            if model.searchPresented, let first = model.searchHits.first {
+                revealSearchHit(first)
+            }
         }
         .onChange(of: workspace.errorMessage) { _, value in
             if let value { model.errorMessage = value; workspace.errorMessage = nil }
@@ -105,6 +140,7 @@ struct ContentView: View {
         }
         .onChange(of: model.searchPresented) { _, visible in
             if visible { DispatchQueue.main.async { searchFocused = true } }
+            else { model.clearSearch() }
         }
     }
 
@@ -127,14 +163,17 @@ struct ContentView: View {
                         if effectiveMode(document) != .original {
                             StructuredReadingView(model: model, document: document,
                                 pageNumber: effectiveMode(document) == .dual && !model.syncScrolling ? $independentTranslatedPage : $model.page,
-                                navigation: pageNavigation,
-                                acceptsNavigation: model.syncScrolling || effectiveMode(document) != .dual,
+                                navigation: model.syncScrolling || effectiveMode(document) != .dual ? pageNavigation : translatedNavigation,
+                                acceptsNavigation: true,
                                 synchronizesScrolling: model.syncScrolling && effectiveMode(document) == .dual,
                                 synchronizer: scrollSynchronizer,
                                 onLocate: { page, bbox in
                                     model.readingMode = .dual
-                                    navigate(to: page, inOriginal: true)
-                                    pageNavigation = PDFPageNavigation(page: page, sourceBounds: bbox)
+                                    navigate(to: page, sourceBounds: bbox, inOriginal: true)
+                                },
+                                onAskAssistant: { pageNum, text in
+                                    assistantSnippetRequest = (UUID(), pageNum, text)
+                                    inspector = .assistant
                                 })
                         }
                     }.frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -210,7 +249,7 @@ struct ContentView: View {
                 Button("在 Finder 中显示输出") { model.openOutputFolder() }
                     .disabled(!document.hasTranslation)
             } label: {
-                Text("导出 PDF")
+                Text("导出")
             }
             .menuStyle(.borderedButton).tint(.blue).fixedSize()
         }
@@ -266,49 +305,123 @@ struct ContentView: View {
                           zoom: model.zoom,
                           synchronizesScrolling: model.syncScrolling && effectiveMode(document) == .dual,
                           synchronizer: scrollSynchronizer,
-                          searchQuery: model.searchPresented ? model.searchQuery : "",
+                          searchHighlights: model.searchPresented ? model.pdfHighlightRanges : [:],
                           workspace: workspace, documentID: document.id)
         }
     }
 
     private var searchBar: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-            TextField(model.readingMode == .translated ? "搜索译文中的文字" : "搜索原文中的文字", text: $model.searchQuery)
-                .textFieldStyle(.roundedBorder).frame(maxWidth: 320)
-                .focused($searchFocused).onSubmit { model.search(); showsSearchResults = !model.searchHits.isEmpty }
-            Button("搜索") { model.search(); showsSearchResults = !model.searchHits.isEmpty }
-            Button("结果 \(model.searchHits.count)") { showsSearchResults.toggle() }
+            TextField(model.readingMode == .original ? "搜索原文中的文字" : "搜索原文与译文中的文字", text: $model.searchQuery)
+                .textFieldStyle(.roundedBorder).frame(maxWidth: 280)
+                .focused($searchFocused)
+                .onSubmit {
+                    let trimmed = model.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty && trimmed == model.lastCompletedSearchQuery && !model.searchHits.isEmpty {
+                        if let hit = model.stepSearchHit(1) { revealSearchHit(hit) }
+                    } else {
+                        model.search()
+                    }
+                }
+                .onExitCommand { model.searchPresented = false; showsSearchResults = false }
+            if let document = model.selectedDocument, hasReadableTranslation(document) {
+                Picker("范围", selection: $model.searchScope) {
+                    ForEach(DocumentSearchScope.allCases) { Text($0.title).tag($0) }
+                }
+                .labelsHidden().pickerStyle(.menu).frame(width: 72)
+                .help("筛选搜索范围")
+            }
+            if !model.searchHits.isEmpty {
+                Text("\(max(1, model.currentSearchHitIndex + 1)) / \(model.searchHits.count)")
+                    .font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit()
+            } else if !model.lastCompletedSearchQuery.isEmpty {
+                Text("0 / 0").font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit()
+            }
+            Button {
+                if let hit = model.stepSearchHit(-1) { revealSearchHit(hit) }
+            } label: { Image(systemName: "chevron.up") }
+                .disabled(model.searchHits.isEmpty).help("上一项 (⇧⌘G)").accessibilityLabel("上一项搜索结果")
+            Button {
+                if let hit = model.stepSearchHit(1) { revealSearchHit(hit) }
+            } label: { Image(systemName: "chevron.down") }
+                .disabled(model.searchHits.isEmpty).help("下一项 (⌘G)").accessibilityLabel("下一项搜索结果")
+            Button("列表 \(model.searchHits.count)") { showsSearchResults.toggle() }
                 .disabled(model.searchHits.isEmpty)
                 .popover(isPresented: $showsSearchResults, arrowEdge: .bottom) {
                     VStack(alignment: .leading, spacing: 0) {
-                        Text("搜索结果 · \(model.searchHits.count) 页")
+                        Text("搜索结果 · \(model.searchHits.count) 页命中")
                             .font(.headline).padding(14)
                         Divider()
                         ScrollView {
                             LazyVStack(alignment: .leading, spacing: 0) {
-                                ForEach(model.searchHits) { hit in
+                                ForEach(Array(model.searchHits.enumerated()), id: \.element.id) { index, hit in
                                     Button {
-                                        navigate(to: hit.page)
+                                        model.currentSearchHitIndex = index
+                                        revealSearchHit(hit)
                                         showsSearchResults = false
                                     } label: {
                                         VStack(alignment: .leading, spacing: 6) {
-                                            Text("第 \(hit.page) 页").font(.caption.weight(.semibold)).foregroundStyle(.blue)
+                                            HStack(spacing: 6) {
+                                                Text("第 \(hit.page) 页").font(.caption.weight(.semibold)).foregroundStyle(.blue)
+                                                Text(hit.source == .translation ? "译文" : "原文")
+                                                    .font(.caption2).foregroundStyle(.secondary)
+                                                    .padding(.horizontal, 5).padding(.vertical, 1)
+                                                    .background(.quaternary, in: Capsule())
+                                                if hit.matchCount > 1 {
+                                                    Text("\(hit.matchCount) 处").font(.caption2).foregroundStyle(.tertiary)
+                                                }
+                                            }
                                             Text(hit.text).font(.subheadline).lineLimit(3).foregroundStyle(.primary)
-                                        }.frame(maxWidth: .infinity, alignment: .leading).padding(13)
+                                        }
+                                        .frame(maxWidth: .infinity, alignment: .leading).padding(13)
+                                        .background(index == model.currentSearchHitIndex ? Color.accentColor.opacity(0.10) : .clear)
                                     }.buttonStyle(.plain)
                                     Divider()
                                 }
                             }
                         }
-                    }.frame(width: 380, height: 360)
+                    }.frame(width: 390, height: 360)
                 }
             Spacer()
             Button { model.searchPresented = false; showsSearchResults = false } label: { Image(systemName: "xmark") }
-                .buttonStyle(.borderless).help("关闭搜索").accessibilityLabel("关闭搜索")
+                .buttonStyle(.borderless).help("关闭搜索 (Esc)").accessibilityLabel("关闭搜索")
         }
         .controlSize(.small).padding(.horizontal, 19).padding(.vertical, 9)
         .background(.bar)
+        .onExitCommand { model.searchPresented = false; showsSearchResults = false }
+    }
+
+    private func revealSearchHit(_ hit: SearchHit) {
+        guard let document = model.selectedDocument else { return }
+        if hit.source == .translation {
+            if effectiveMode(document) == .original && hasReadableTranslation(document) {
+                model.readingMode = .dual
+            }
+            if model.syncScrolling || effectiveMode(document) != .dual {
+                navigate(to: hit.page, sourceBounds: hit.firstBBox, inOriginal: false)
+            } else {
+                let targetPage = max(1, min(document.pageCount, hit.page))
+                independentTranslatedPage = targetPage
+                translatedNavigation = PDFPageNavigation(page: targetPage, sourceBounds: hit.firstBBox)
+            }
+        } else {
+            var bounds: [Double]? = nil
+            if let range = hit.firstRange,
+               let pdf = PDFDocument(url: document.originalURL),
+               let pdfPage = pdf.page(at: hit.page - 1),
+               let selection = pdfPage.selection(for: range) {
+                let pageRect = pdfPage.bounds(for: .cropBox)
+                let rect = selection.bounds(for: pdfPage)
+                if !rect.isEmpty {
+                    let topY = pageRect.maxY - rect.maxY
+                    let bottomY = pageRect.maxY - rect.minY
+                    bounds = [Double(rect.minX - pageRect.minX), Double(topY),
+                              Double(rect.maxX - pageRect.minX), Double(bottomY)]
+                }
+            }
+            navigate(to: hit.page, sourceBounds: bounds, inOriginal: true)
+        }
     }
 
     private var jobProgress: some View {
@@ -368,13 +481,13 @@ struct ContentView: View {
 
     /// Only the original PDF pane follows a jump while dual panes scroll independently.
     /// A target in the original PDF (outline, notes, evidence) leaves a translation-only view.
-    private func navigate(to requestedPage: Int, inOriginal: Bool = false) {
+    private func navigate(to requestedPage: Int, sourceBounds: [Double]? = nil, inOriginal: Bool = false) {
         guard let document = model.selectedDocument else { return }
         let page = max(1, min(document.pageCount, requestedPage))
         workspace.currentPage = page
         model.page = page
         if inOriginal && effectiveMode(document) == .translated { model.readingMode = .original }
-        pageNavigation = PDFPageNavigation(page: page)
+        pageNavigation = PDFPageNavigation(page: page, sourceBounds: sourceBounds)
     }
 
     private func openReadingWorkspace() {
@@ -440,7 +553,8 @@ struct ContentView: View {
                                     ), apiKey: { try await model.key(for: $0) },
                                     onNavigate: { navigate(to: $0, inOriginal: true) }, onSaveNote: { text in
                     workspace.addNote(text: text); inspector = .notes
-                }, expansionTerms: { model.glossaries.expansionTerms(for: $0) })
+                }, expansionTerms: { model.glossaries.expansionTerms(for: $0) },
+                   incomingSelectionRequest: assistantSnippetRequest)
             } else {
                 AnnotationsPanel(workspace: workspace) { navigate(to: $0, inOriginal: true) }
             }

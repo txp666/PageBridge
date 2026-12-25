@@ -147,6 +147,31 @@ def build_context(documents, request):
         return context
     source = document["input_path"]
     pages, scanned, remaining = {}, [], 240000
+    reading_pages_by_num = None
+    attempted_reading_load = False
+
+    def reading_fallback_text(page_index: int) -> str:
+        nonlocal reading_pages_by_num, attempted_reading_load
+        if not attempted_reading_load:
+            attempted_reading_load = True
+            if document.get("reading_path"):
+                try:
+                    from . import structured as structured_reading
+                    _, (_, reading_pages_by_num, _, _) = structured_reading._committed_snapshot_for_doc(documents.root, document)
+                except AppError:
+                    reading_pages_by_num = None
+        if not reading_pages_by_num:
+            return ""
+        page_obj = reading_pages_by_num.get(page_index + 1)
+        if not page_obj:
+            return ""
+        parts = [
+            (b.get("sourceText") or "").strip()
+            for b in page_obj.get("blocks", ())
+            if b.get("sourceType") != "page_number" and (b.get("sourceText") or "").strip()
+        ]
+        return "\n".join(parts)
+
     try:
         with pymupdf.open(source) as pdf:
             if pdf.needs_pass or pdf.page_count != document["page_count"]:
@@ -160,7 +185,10 @@ def build_context(documents, request):
                     break
                 seen.add(index)
                 scanned.append(index)
-                text = pdf[index].get_text()[:min(12000, remaining)].strip()
+                raw_text = pdf[index].get_text().strip()
+                if not raw_text:
+                    raw_text = reading_fallback_text(index)
+                text = raw_text[:min(12000, remaining)].strip()
                 remaining -= len(text)
                 if text:
                     pages[index] = text

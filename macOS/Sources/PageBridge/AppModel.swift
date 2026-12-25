@@ -8,6 +8,7 @@ import PageBridgeCore
 @MainActor
 final class AppModel: ObservableObject {
     let library = LibraryModel()
+    let sourcePages = ReadingSourcePages()
     @Published var documents: [DocumentRecord] = []
     @Published var selectedID: UUID?
     @Published var settingsPresented = false
@@ -17,7 +18,10 @@ final class AppModel: ObservableObject {
     @Published private(set) var minerUUpdateMessage = ""
     @Published private var parseTiming: (documentID: UUID, seconds: Double)?
     @Published var readingMode: ReadingMode = .original
-    @Published var structuredReading: StructuredReadingDocument?
+    @Published var structuredReading: StructuredReadingDocument? {
+        didSet { structuredReadingRevision &+= 1 }
+    }
+    @Published private(set) var structuredReadingRevision = 0
     @Published var readingLoadError: String?
     @Published var readingLoading = false
     @Published private(set) var readingNavigationRequest: PDFPageNavigation?
@@ -31,11 +35,19 @@ final class AppModel: ObservableObject {
     @Published var zoom = 1.0
     @Published var syncScrolling = true
     @Published var searchQuery = ""
+    @Published var searchScope: DocumentSearchScope = .all
     @Published var searchHits: [SearchHit] = []
+    @Published var currentSearchHitIndex: Int = -1
+    @Published private(set) var searchResultRevision: Int = 0
+    @Published private(set) var lastCompletedSearchQuery: String = ""
+    @Published private(set) var searchStepCommand: (revision: Int, delta: Int) = (0, 0)
+    @Published private(set) var pdfHighlightRanges: [Int: [NSRange]] = [:]
+    @Published private(set) var readingHighlightBlocks: [Int: Set<String>] = [:]
     @Published var searchPresented = false
     @Published var translationPresented = false
     @Published var glossaryManagerPresented = false
     @Published var addTermRequest: AddTermRequest?
+    @Published var activeSelectionText = ""
     @Published var librarySearchPresented = false
     @Published private(set) var glossaries = GlossaryLibrary()
     @Published var errorMessage: String?
@@ -55,8 +67,14 @@ final class AppModel: ObservableObject {
     private var credentials: ServiceCredentials?
     private var activeAttempt: UUID?
     private var activeBatchNumber: Int?
+    private var activePlanTotalPages: Int?
+    private var activePlanCompletedPages = 0
+    private var activeBatchPageCount = 0
     private var healthCheckRunning = false
+    private let searchIndex = DocumentSearchIndex()
+    private var searchTask: Task<Void, Never>?
     private var searchRevision = 0
+    private var readingLoadGeneration = 0
 
     var selectedDocument: DocumentRecord? { documents.first { $0.id == selectedID } }
     var activeService: ServiceConfiguration? { services.first { $0.id == activeServiceID } }
@@ -74,14 +92,16 @@ final class AppModel: ObservableObject {
         do {
             let repository = try DocumentRepository(); self.repository = repository
             credentials = ServiceCredentials(root: repository.root)
+            var recoveredInterrupted = false
             documents = try repository.loadDocuments().map { record in
                 var record = record
                 if record.status == .running || record.status == .cancelling {
                     record.status = .interrupted; record.lastError = "应用在上次任务结束前退出，可重新翻译。"
+                    recoveredInterrupted = true
                 }
                 return record
             }
-            try repository.saveDocuments(documents)
+            if recoveredInterrupted { try repository.saveDocuments(documents) }
             if let preferences = try repository.loadPreferences(), !preferences.services.isEmpty {
                 services = preferences.services; activeServiceID = preferences.activeServiceID
             } else {
@@ -106,7 +126,8 @@ final class AppModel: ObservableObject {
         restoreReadingState(document)
         library.markOpened(id: id)
         reloadStructuredReading()
-        searchQuery = ""; searchHits = []; searchRevision += 1
+        searchTask?.cancel(); searchTask = nil
+        searchQuery = ""; searchHits = []; pdfHighlightRanges = [:]; readingHighlightBlocks = [:]; searchRevision += 1
     }
 
     private static func pageKey(_ id: UUID) -> String { "PageBridge.readingPage.\(id.uuidString)" }
@@ -139,10 +160,10 @@ final class AppModel: ObservableObject {
     /// so opening a search result does not duplicate its notes or translations.
     func importLiteraturePDF(_ url: URL) throws {
         guard repository != nil else { throw BridgeError.message("文档库不可用，请重新打开应用后重试。") }
-        let hash = try DocumentRepository.sha256(url)
+        let hash = try DocumentRepository.verifiedSHA256(url)
         if let existing = documents.first(where: {
             $0.inputSHA256 == hash && !library.isTrashed(id: $0.id)
-                && (try? DocumentRepository.sha256($0.originalURL)) == hash
+                && (try? DocumentRepository.verifiedSHA256($0.originalURL)) == hash
         }) {
             library.filter = .all; library.searchQuery = ""
             selectDocument(existing.id)
@@ -171,24 +192,65 @@ final class AppModel: ObservableObject {
     func refreshEngine() {
         guard !healthCheckRunning else { return }
         healthCheckRunning = true
+        let engineStampKey = "PageBridge.verifiedEngineStamp"
+        let versionKey = "PageBridge.verifiedEngineDescription"
+        let bundleShort = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
+        let bundleBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
+        if let location = try? EngineLocation.find() {
+            let stamp = Self.engineHealthStamp(bundleShort: bundleShort, bundleBuild: bundleBuild, location: location)
+            if UserDefaults.standard.string(forKey: engineStampKey) == stamp {
+                engineReady = true
+                engineDescription = UserDefaults.standard.string(forKey: versionKey) ?? "翻译引擎就绪"
+                if !isWorkerBusy { statusMessage = "引擎就绪。选择 PDF 开始翻译。" }
+            }
+        }
         Task {
             defer { healthCheckRunning = false }
             do {
                 let location = try EngineLocation.find()
+                let stamp = Self.engineHealthStamp(bundleShort: bundleShort, bundleBuild: bundleBuild, location: location)
                 let health = EngineRunner(location: location)
                 let event = try await health.run(WorkerRequest(action: "health"))
                 engineReady = true
                 engineDescription = event.engineVersion ?? "翻译引擎就绪"
+                UserDefaults.standard.set(stamp, forKey: engineStampKey)
+                UserDefaults.standard.set(engineDescription, forKey: versionKey)
                 if !isWorkerBusy { statusMessage = "引擎就绪。选择 PDF 开始翻译。" }
             } catch {
+                UserDefaults.standard.removeObject(forKey: engineStampKey)
                 engineReady = false; engineDescription = error.localizedDescription
                 if !isWorkerBusy { statusMessage = "引擎未就绪，请检查安装。" }
             }
         }
     }
 
-    static let translationBatchLimit = 50
-    enum TranslationScope { case full, append, retryBlocks([String]), retryTerms([String]), rebuildLayout }
+    private static func engineHealthStamp(bundleShort: String, bundleBuild: String, location: EngineLocation) -> String {
+        let dir = location.worker.deletingLastPathComponent()
+        let tracked = ["worker.py", "structured_reading.py", "rate_limit.py", "model-capabilities.json", "reading_export.py", "reading_markdown.py"]
+        let parts = tracked.map { name -> String in
+            var st = stat()
+            let path = dir.appendingPathComponent(name).path
+            guard stat(path, &st) == 0 else { return "\(name):0" }
+            return "\(name):\(st.st_size):\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec)"
+        }.joined(separator: "|")
+        return "\(bundleShort)-\(bundleBuild)-\(location.worker.path)-\(parts)"
+    }
+
+    static let translationBatchLimit = TranslationBatchPlanner.translationBatchLimit
+    static let singleBatchPageLimit = TranslationBatchPlanner.singleBatchPageLimit
+    enum TranslationScope { case full, append, retry(pages: [Int], blocks: [String]), retryTerms([String]), rebuildLayout }
+
+    static func parsePageSelection(_ range: String?, pageCount: Int) -> [Int] {
+        TranslationBatchPlanner.parsePageSelection(range, pageCount: pageCount)
+    }
+
+    static func formatPageSelection(_ pages: [Int]) -> String {
+        TranslationBatchPlanner.formatPageSelection(pages)
+    }
+
+    static func planProgressiveBatches(targetPages: [Int], currentPage: Int, isLocal: Bool, concurrency: Int) -> [[Int]] {
+        TranslationBatchPlanner.planProgressiveBatches(targetPages: targetPages, currentPage: currentPage, isLocal: isLocal, concurrency: concurrency)
+    }
 
     func rebuildReadingLayout() {
         guard let reading = structuredReading, selectedDocument?.readingPath != nil else { return }
@@ -239,38 +301,83 @@ final class AppModel: ObservableObject {
             preparingTranslation = false; translationPresented = false
             defer {
                 isTranslating = false; activeJobDocumentID = nil; activeBatchNumber = nil
+                activePlanTotalPages = nil; activePlanCompletedPages = 0; activeBatchPageCount = 0
                 runner = nil; activeAttempt = nil; progress = nil
             }
-            var nextPages = pages
-            var batchScope = scope
-            var batch = 1
-            var savedPageCount = 0
-            while !cancelRequested {
-                activeBatchNumber = automaticallyContinue ? batch : nil
-                guard let (saved, result) = try await translateBatch(document: document, repository: repository,
-                    location: location, service: engineService, sourceLanguage: sourceLanguage, targetLanguage: targetLanguage,
-                    pages: nextPages, translateTables: batch == 1 ? translateTables : nil, parseWorkers: parseWorkers,
-                    glossaryIDs: glossaryIDs, scope: batchScope)
-                else { return }
-                document = saved
-                guard automaticallyContinue, !cancelRequested else { return }
-                guard let selectedPages = result.selectedPages, selectedPages.count > savedPageCount else {
-                    statusMessage = "第 \(batch) 批已保存。页码进度未推进，自动翻译已暂停。"
-                    return
-                }
-                savedPageCount = selectedPages.count
-                let translated = Set(selectedPages)
-                let next = (1...document.pageCount).lazy.filter { !translated.contains($0) }.prefix(Self.translationBatchLimit)
-                guard !next.isEmpty else {
-                    let savedMessage = "已保存全部 \(document.pageCount) 页的阅读稿。"
-                    statusMessage = document.status == .partial
-                        ? savedMessage + "部分内容保留原文，未译段落可单独重试。" : savedMessage
-                    return
-                }
-                nextPages = next.map(String.init).joined(separator: ",")
-                batchScope = .append
-                batch += 1
+            let existingPages: Set<Int>
+            if case .append = scope, let readingURL = document.readingURL,
+               let draft = try? StructuredReadingDocument.load(readingURL, for: document) {
+                existingPages = Set(draft.selectedPages)
+            } else {
+                existingPages = []
             }
+            let isProgressiveCapable: Bool
+            switch scope {
+            case .full, .append: isProgressiveCapable = true
+            case .retry, .retryTerms, .rebuildLayout: isProgressiveCapable = false
+            }
+            if isProgressiveCapable {
+                let plannedPages = Self.parsePageSelection(pages, pageCount: document.pageCount)
+                    .filter { !existingPages.contains($0) }
+                let isLocal = service?.kind == .ollama
+                let concurrency = service?.concurrency ?? 2
+                let batches = Self.planProgressiveBatches(
+                    targetPages: plannedPages,
+                    currentPage: selectedID == documentID ? page : 1,
+                    isLocal: isLocal,
+                    concurrency: concurrency
+                )
+                let totalPlanned = plannedPages.count
+                activePlanTotalPages = batches.count > 1 ? totalPlanned : nil
+                activePlanCompletedPages = 0
+                var batchScope = scope
+                var savedPageCount = existingPages.count
+                for (index, batchPages) in batches.enumerated() {
+                    if cancelRequested { return }
+                    let batch = index + 1
+                    activeBatchNumber = batches.count > 1 ? batch : nil
+                    activeBatchPageCount = batchPages.count
+                    let currentGlossaries: [String]
+                    if batch > 1, let latest = documents.first(where: { $0.id == documentID }) {
+                        var merged = glossaryIDs
+                        for gid in latest.glossaryIDs ?? [] where !merged.contains(gid) { merged.append(gid) }
+                        currentGlossaries = merged
+                    } else {
+                        currentGlossaries = glossaryIDs
+                    }
+                    let rangeArg = Self.formatPageSelection(batchPages)
+                    guard let (saved, result) = try await translateBatch(document: document, repository: repository,
+                        location: location, service: engineService, sourceLanguage: sourceLanguage, targetLanguage: targetLanguage,
+                        pages: rangeArg, translateTables: batch == 1 ? translateTables : nil, parseWorkers: parseWorkers,
+                        glossaryIDs: currentGlossaries, scope: batchScope)
+                    else { return }
+                    document = saved
+                    activePlanCompletedPages = min(totalPlanned, activePlanCompletedPages + batchPages.count)
+                    if cancelRequested { return }
+                    if result.rateLimitPaused == true {
+                        statusMessage = "触发接口限流保护，已保存前 \(activePlanCompletedPages) 页译稿并暂停自动续译；稍后可继续翻译剩余页面。"
+                        return
+                    }
+                    if let selectedPages = result.selectedPages {
+                        if index + 1 < batches.count && selectedPages.count <= savedPageCount {
+                            statusMessage = "第 \(batch) 批已保存。页码进度未推进，自动翻译已暂停。"
+                            return
+                        }
+                        savedPageCount = selectedPages.count
+                    }
+                    batchScope = .append
+                }
+                if batches.count > 1 {
+                    let doneMessage = "已完成 \(totalPlanned) / \(totalPlanned) 页，阅读稿已全部保存。"
+                    statusMessage = document.status == .partial
+                        ? doneMessage + "部分内容保留原文，未译段落可单独重试。" : doneMessage
+                }
+                return
+            }
+            _ = try await translateBatch(document: document, repository: repository,
+                location: location, service: engineService, sourceLanguage: sourceLanguage, targetLanguage: targetLanguage,
+                pages: pages, translateTables: translateTables, parseWorkers: parseWorkers,
+                glossaryIDs: glossaryIDs, scope: scope)
         } catch {
             statusMessage = error.localizedDescription
             errorMessage = error.localizedDescription
@@ -289,29 +396,46 @@ final class AppModel: ObservableObject {
             if !hasUnsavedReading { try? FileManager.default.removeItem(at: staging) }
             runner = nil; activeAttempt = nil; progress = nil
         }
-        var retryBlockIds: [String]?, retryTerms: [String]?, building = false, rebuildLayout = false
+        var retryBlockIds: [String]?, retryPages: [Int]?, retryTerms: [String]?, building = false, rebuildLayout = false
         switch scope {
         case .full: break
         case .append: building = true
-        case .retryBlocks(let ids): retryBlockIds = ids
+        case .retry(let pagesToRetry, let ids):
+            retryPages = pagesToRetry.isEmpty ? nil : pagesToRetry
+            retryBlockIds = ids.isEmpty ? nil : ids
         case .retryTerms(let terms): retryTerms = terms
         case .rebuildLayout: rebuildLayout = true
         }
-        let reusesDraft = retryBlockIds != nil || retryTerms != nil || rebuildLayout
+        let reusesDraft = retryBlockIds != nil || retryPages != nil || retryTerms != nil || rebuildLayout
+        let activeGlossaryIDs = reusesDraft ? (document.glossaryIDs ?? []) : glossaryIDs
+        let targetHintPages: [Int] = {
+            if let pages, !pages.isEmpty { return Self.parsePageSelection(pages, pageCount: document.pageCount) }
+            if let retryPages, !retryPages.isEmpty { return retryPages.map { $0 + 1 } }
+            return structuredReading?.selectedPages ?? Array(1...min(document.pageCount, 50))
+        }()
+        let hintText: String
+        if rebuildLayout || activeGlossaryIDs.isEmpty {
+            hintText = ""
+        } else {
+            let pdfURL = document.originalURL
+            let draftSnapshot = selectedID == document.id ? structuredReading : nil
+            hintText = await Task.detached(priority: .userInitiated) {
+                TranslationBatchPlanner.extractGlossaryHintText(pdfURL: pdfURL, pages: targetHintPages, reading: draftSnapshot)
+            }.value
+        }
         // Retries reuse the draft's glossaries; deleted ones are simply skipped.
-        let terms = rebuildLayout ? "" : glossaries.combinedText(reusesDraft ? (document.glossaryIDs ?? []) : glossaryIDs)
+        let glossaryCompilation = rebuildLayout ? nil : glossaries.compile(activeGlossaryIDs, documentText: hintText)
+        let terms = glossaryCompilation?.text ?? ""
         let request = WorkerRequest(action: rebuildLayout ? "rebuild_reading" : "translate", jobID: document.id, attemptID: attempt,
             inputPath: document.inputPath, outputDirectory: staging.path, sourceLanguage: sourceLanguage,
             targetLanguage: targetLanguage, pages: pages, service: service, readingPath: reusesDraft || building ? document.readingPath : nil,
-            retryBlockIds: retryBlockIds, glossary: terms.isEmpty ? nil : terms, retryTerms: retryTerms,
+            retryBlockIds: retryBlockIds, retryPages: retryPages, glossary: terms.isEmpty ? nil : terms, retryTerms: retryTerms,
             appendPages: building ? true : nil, translateTables: translateTables, parseWorkers: parseWorkers)
         if !rebuildLayout {
             var record = document; record.status = .running; record.attemptID = attempt; record.lastError = nil
             if !reusesDraft && (activeBatchNumber ?? 1) == 1 { try? changeGlossaries { $0.lastUsedIDs = glossaryIDs } }
             try replaceRecord(record)
         }
-        var finished = document
-        if !reusesDraft { finished.glossaryIDs = glossaryIDs }
         let process = EngineRunner(location: location)
         runner = process; activeAttempt = attempt; progress = nil
         statusMessage = rebuildLayout ? "正在准备重新排版…" : batchMessage("正在准备对照阅读…")
@@ -328,6 +452,12 @@ final class AppModel: ObservableObject {
             hasUnsavedReading = true
             runner = nil
             statusMessage = batchMessage("正在验证输出并保存…")
+            var finished = documents.first(where: { $0.id == document.id }) ?? document
+            if !reusesDraft {
+                var merged = glossaryIDs
+                for gid in finished.glossaryIDs ?? [] where !merged.contains(gid) { merged.append(gid) }
+                finished.glossaryIDs = merged
+            }
             let root = repository.root, recordToSave = finished
             let completed = try await Task.detached(priority: .userInitiated) {
                 try DocumentRepository(root: root).commitReading(result: result, document: recordToSave, attempt: attempt, staging: staging)
@@ -341,13 +471,16 @@ final class AppModel: ObservableObject {
             if selectedID == document.id {
                 if !rebuildLayout && (activeBatchNumber == nil || activeBatchNumber == 1) { readingMode = .dual }
                 if !reusesDraft && !building { syncScrolling = true }
-                reloadStructuredReading(navigateToFirst: !reusesDraft && !building)
+                let preserve = building || reusesDraft
+                reloadStructuredReading(navigateToFirst: !reusesDraft && !building, preserveCurrent: preserve)
             }
+            let glossaryNote = (glossaryCompilation?.droppedUserEntries ?? 0) > 0
+                ? (" " + (glossaryCompilation?.warningMessage ?? "")) : ""
             if rebuildLayout { statusMessage = result.message ?? "已重新排版并保存。" }
             else if cancelRequested { statusMessage = "已停止，已保存本批译稿。" }
-            else if retryTerms != nil { statusMessage = result.message ?? "已按术语重译。" }
-            else if completed.status == .partial { statusMessage = "原页译文已保存，未完成的段落保留原文，可单独重试。" }
-            else { statusMessage = batchMessage("原页译文已保存。点击文字或图表可查看完整内容。") }
+            else if retryTerms != nil { statusMessage = (result.message ?? "已按术语重译。") + glossaryNote }
+            else if completed.status == .partial { statusMessage = "原页译文已保存，未完成的段落保留原文，可单独重试。" + glossaryNote }
+            else { statusMessage = batchMessage("原页译文已保存。点击文字或图表可查看完整内容。") + glossaryNote }
             return (completed, result)
         } catch {
             var failed = documents.first { $0.id == document.id } ?? document
@@ -371,6 +504,9 @@ final class AppModel: ObservableObject {
     }
 
     private func batchMessage(_ message: String) -> String {
+        if let total = activePlanTotalPages, total > 0, let batch = activeBatchNumber {
+            return "已完成 \(activePlanCompletedPages) / \(total) 页 · 第 \(batch) 批 · \(message)"
+        }
         guard let activeBatchNumber else { return message }
         return "第 \(activeBatchNumber) 批 · \(message)"
     }
@@ -379,8 +515,16 @@ final class AppModel: ObservableObject {
         guard runner != nil, activeJobDocumentID == documentID, activeAttempt == attempt, !cancelRequested else { return }
         setParseTiming(event.parseSeconds, for: documentID)
         if event.type == "stage" || event.type == "progress" || event.type == "ready" {
-            if let value = event.progress { progress = value }
-            else if event.type == "stage" { progress = nil }
+            if let value = event.progress {
+                if let total = activePlanTotalPages, total > 0, activeBatchPageCount > 0 {
+                    let clamped = min(1, max(0, value))
+                    progress = (Double(activePlanCompletedPages) + clamped * Double(activeBatchPageCount)) / Double(total)
+                } else {
+                    progress = value
+                }
+            } else if event.type == "stage" && activePlanTotalPages == nil {
+                progress = nil
+            }
             if let message = event.message, !message.isEmpty { statusMessage = batchMessage(message) }
             else if let stage = event.stage { statusMessage = batchMessage(stage) }
         }
@@ -407,11 +551,16 @@ final class AppModel: ObservableObject {
         return !isWorkerBusy && !isClearingCache && record.readingURL.map { FileManager.default.fileExists(atPath: $0.path) } == true
     }
 
-    /// The original is copied; translated and bilingual PDFs are built by the worker from the reading draft.
+    /// The original is copied; translated/bilingual PDFs and Markdown are built by the worker from the reading draft.
     func exportSelected(_ kind: ExportKind) {
         guard canExport(kind), let record = selectedDocument, let repository else { return }
-        let panel = NSSavePanel(); panel.allowedContentTypes = [.pdf]
-        panel.nameFieldStringValue = (record.name as NSString).deletingPathExtension + "-" + kind.title.replacingOccurrences(of: " PDF", with: "") + ".pdf"
+        let panel = NSSavePanel()
+        if kind.isMarkdown {
+            panel.allowedContentTypes = [UTType(filenameExtension: "md") ?? .plainText]
+        } else {
+            panel.allowedContentTypes = [.pdf]
+        }
+        panel.nameFieldStringValue = (record.name as NSString).deletingPathExtension + "-" + kind.filenameSuffix + "." + kind.fileExtension
         panel.title = "导出\(kind.title)"; panel.prompt = "导出"
         guard panel.runModal() == .OK, let destination = panel.url else { return }
         do {
@@ -430,8 +579,18 @@ final class AppModel: ObservableObject {
         try DocumentRepository.validateExportDestination(destination, protectedInput: record.originalURL, managedRoot: repository.root)
         let attempt = UUID()
         let process = EngineRunner(location: try EngineLocation.find())
+        var notesPayload: [ExportNotePayload]? = nil
+        if kind.isMarkdown {
+            let binding = AnnotationBinding(documentID: record.id, sourceSHA256: record.inputSHA256)
+            if let annotations = try? AnnotationStore(root: repository.root).load(for: binding), !annotations.isEmpty {
+                notesPayload = annotations.map {
+                    ExportNotePayload(page: $0.page, kind: $0.kind.rawValue, selectedText: $0.selectedText, note: $0.note)
+                }
+            }
+        }
         let request = WorkerRequest(action: "export_reading", jobID: record.id, attemptID: attempt, inputPath: record.inputPath,
-            readingPath: reading.path, outputPath: destination.path, kind: kind.rawValue)
+            readingPath: reading.path, outputPath: destination.path, kind: kind.rawValue,
+            documentTitle: kind.isMarkdown ? record.name : nil, notes: notesPayload)
         runner = process; activeAttempt = attempt; activeJobDocumentID = record.id
         cancelRequested = false; isExporting = true; progress = nil
         statusMessage = "正在导出\(kind.title)…"
@@ -445,9 +604,16 @@ final class AppModel: ObservableObject {
                     Task { @MainActor in self?.receive(event, documentID: record.id, attempt: attempt) }
                 }
                 guard !cancelRequested else { throw BridgeError.cancelled }
-                guard result.artifactType == "reading-export", let count = result.pageCount,
-                      PDFDocument(url: destination)?.pageCount == count else {
-                    throw BridgeError.message("导出的 PDF 未通过完整性检查。")
+                if kind.isMarkdown {
+                    guard result.artifactType == "reading-export",
+                          FileManager.default.fileExists(atPath: destination.path) else {
+                        throw BridgeError.message("导出的 Markdown 未通过完整性检查。")
+                    }
+                } else {
+                    guard result.artifactType == "reading-export", let count = result.pageCount,
+                          PDFDocument(url: destination)?.pageCount == count else {
+                        throw BridgeError.message("导出的 PDF 未通过完整性检查。")
+                    }
                 }
                 statusMessage = result.message ?? "\(kind.title) 已导出至 \(destination.path)"
             } catch {
@@ -512,54 +678,111 @@ final class AppModel: ObservableObject {
         catch { errorMessage = error.localizedDescription; return false }
     }
 
-    func search() {
+    func clearSearch() {
+        searchTask?.cancel(); searchTask = nil
+        searchRevision += 1
+        searchHits = []; pdfHighlightRanges = [:]; readingHighlightBlocks = [:]
+        currentSearchHitIndex = -1; lastCompletedSearchQuery = ""
+        searchResultRevision &+= 1
+    }
+
+    func requestSearchStep(_ delta: Int) {
+        guard searchPresented, !searchHits.isEmpty else { return }
+        searchStepCommand = (searchStepCommand.revision &+ 1, delta)
+    }
+
+    func stepSearchHit(_ delta: Int) -> SearchHit? {
+        guard !searchHits.isEmpty else { currentSearchHitIndex = -1; return nil }
+        if currentSearchHitIndex < 0 || currentSearchHitIndex >= searchHits.count {
+            currentSearchHitIndex = delta >= 0 ? 0 : searchHits.count - 1
+        } else {
+            let count = searchHits.count
+            currentSearchHitIndex = (currentSearchHitIndex + delta % count + count) % count
+        }
+        return searchHits[currentSearchHitIndex]
+    }
+
+    func search(debounced: Bool = false) {
+        searchTask?.cancel()
         searchRevision += 1; let revision = searchRevision
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let selectedDocument, !query.isEmpty else { searchHits = []; return }
-        if readingMode == .translated, let reading = structuredReading {
-            searchHits = reading.pages.compactMap { page in
-                Self.hit(page: page.pageNumber, content: page.blocks.map(\.displayText).joined(separator: "\n"), query: query)
-            }
+        guard let selectedDocument, !query.isEmpty else {
+            searchHits = []; pdfHighlightRanges = [:]; readingHighlightBlocks = [:]
+            currentSearchHitIndex = -1; lastCompletedSearchQuery = ""
+            searchResultRevision &+= 1
             return
         }
         let url = selectedDocument.originalURL
-        Task {
-            let hits = await Task.detached(priority: .userInitiated) { () -> [SearchHit] in
-                guard let pdf = PDFDocument(url: url) else { return [] }
-                var hits: [SearchHit] = []
-                for index in 0..<pdf.pageCount {
-                    guard let hit = Self.hit(page: index + 1, content: pdf.page(at: index)?.string ?? "", query: query) else { continue }
-                    hits.append(hit)
-                    if hits.count >= 100 { break }
+        let inputSHA256 = selectedDocument.inputSHA256
+        let mode = readingMode
+        let scope = searchScope
+        let reading = structuredReading
+        let index = searchIndex
+        searchTask = Task(priority: .userInitiated) {
+            if debounced {
+                try? await Task.sleep(nanoseconds: 180_000_000)
+                if Task.isCancelled { return }
+            }
+            let searchOrig = (scope == .all || scope == .original) && (mode != .translated || reading == nil || scope == .original)
+            let searchTrans = (scope == .all || scope == .translation) && reading != nil && (mode != .original || scope == .translation)
+            var combinedHits: [SearchHit] = []
+            var pdfRanges: [Int: [NSRange]] = [:]
+            var readingBlocks: [Int: Set<String>] = [:]
+            if searchOrig {
+                if let (origHits, ranges) = try? await index.searchOriginal(url: url, inputSHA256: inputSHA256, query: query) {
+                    combinedHits.append(contentsOf: origHits)
+                    pdfRanges = ranges
                 }
-                return hits
-            }.value
-            guard revision == searchRevision else { return }
-            searchHits = hits
+            }
+            guard !Task.isCancelled else { return }
+            if searchTrans, let reading {
+                let transOutcome = await withTaskCancellationHandler {
+                    await Task.detached(priority: .userInitiated) {
+                        try? DocumentSearchIndex.searchStructured(reading: reading, query: query)
+                    }.value
+                } onCancel: {}
+                if let (transHits, blocks) = transOutcome {
+                    combinedHits.append(contentsOf: transHits)
+                    readingBlocks = blocks
+                }
+            }
+            combinedHits.sort { lhs, rhs in
+                if lhs.page != rhs.page { return lhs.page < rhs.page }
+                return lhs.source == .original && rhs.source == .translation
+            }
+            guard !Task.isCancelled, revision == searchRevision else { return }
+            searchHits = combinedHits
+            pdfHighlightRanges = pdfRanges
+            readingHighlightBlocks = readingBlocks
+            lastCompletedSearchQuery = query
+            currentSearchHitIndex = combinedHits.isEmpty ? -1 : 0
+            searchResultRevision &+= 1
         }
     }
 
-    private nonisolated static func hit(page: Int, content: String, query: String) -> SearchHit? {
-        guard let range = content.range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) else { return nil }
-        let start = content.index(range.lowerBound, offsetBy: -25, limitedBy: content.startIndex) ?? content.startIndex
-        let end = content.index(range.upperBound, offsetBy: 65, limitedBy: content.endIndex) ?? content.endIndex
-        return SearchHit(page: page, text: String(content[start..<end]).replacingOccurrences(of: "\n", with: " "))
-    }
-
-    func reloadStructuredReading(navigateToFirst: Bool = false) {
-        structuredReading = nil; readingLoadError = nil
-        guard let record = selectedDocument, let url = record.readingURL else { readingLoading = false; return }
-        readingLoading = true
+    func reloadStructuredReading(navigateToFirst: Bool = false, preserveCurrent: Bool = false) {
+        readingLoadGeneration &+= 1
+        let generation = readingLoadGeneration
+        if !preserveCurrent { structuredReading = nil }
+        readingLoadError = nil
+        guard let record = selectedDocument, let url = record.readingURL else {
+            structuredReading = nil; readingLoading = false; return
+        }
+        readingLoading = !preserveCurrent
         Task {
             let result = await Task.detached(priority: .userInitiated) {
                 Result { try StructuredReadingDocument.load(url, for: record) }
             }.value
-            guard selectedID == record.id, selectedDocument?.readingPath == record.readingPath else { return }
+            guard generation == readingLoadGeneration, selectedID == record.id,
+                  selectedDocument?.readingPath == record.readingPath else { return }
             readingLoading = false
             switch result {
             case .success(var reading):
                 structuredReading = reading
-                if navigateToFirst, let first = reading.selectedPages.first {
+                if searchPresented && !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    search()
+                }
+                if navigateToFirst, !reading.selectedPages.contains(page), let first = reading.selectedPages.first {
                     page = first
                     // Page reports from scrolling do not move PDFKit. Completion
                     // must also issue an explicit navigation request for the source.
@@ -567,18 +790,42 @@ final class AppModel: ObservableObject {
                 }
                 // Older immutable drafts already contain the cleared background needed to measure their lines.
                 if reading.pages.contains(where: \.needsLayoutMeasurement) {
+                    let initialSHA = await Task.detached(priority: .utility) {
+                        try? DocumentRepository.sha256(url)
+                    }.value
                     let request = WorkerRequest(action: "reading_layout", inputPath: record.inputPath, readingPath: url.path)
                     guard let result = try? await EngineRunner(location: try EngineLocation.find()).run(request),
-                          let edges = result.layoutRightEdges, selectedID == record.id,
+                          let edges = result.layoutRightEdges, generation == readingLoadGeneration,
+                          selectedID == record.id,
                           selectedDocument?.readingPath == record.readingPath else { return }
-                    for index in reading.pages.indices {
-                        let key = String(reading.pages[index].pageNumber)
+                    var updatedPages = reading.pages
+                    for index in updatedPages.indices {
+                        let key = String(updatedPages[index].pageNumber)
                         if let measured = edges[key] {
-                            reading.pages[index].layoutRightEdges = measured
-                            reading.pages[index].cellLayouts = result.cellLayouts?[key]
+                            updatedPages[index].layoutRightEdges = measured
+                            updatedPages[index].cellLayouts = result.cellLayouts?[key] ?? [:]
                         }
                     }
+                    reading.pages = updatedPages
                     structuredReading = reading
+                    if let repository, let initialSHA,
+                       activeJobDocumentID != record.id,
+                       let current = documents.first(where: { $0.id == record.id }),
+                       current.readingPath == record.readingPath,
+                       current.attemptID == record.attemptID,
+                       current.status != .running, current.status != .cancelling {
+                        let expectedPath = url.path
+                        let cellLayouts = result.cellLayouts
+                        Task.detached(priority: .utility) {
+                            try? repository.persistReadingLayoutUpgrade(
+                                document: current,
+                                expectedReadingPath: expectedPath,
+                                expectedReadingSHA256: initialSHA,
+                                layoutRightEdges: edges,
+                                cellLayouts: cellLayouts
+                            )
+                        }
+                    }
                 }
             case .failure(let error): readingLoadError = error.localizedDescription
             }
@@ -586,12 +833,82 @@ final class AppModel: ObservableObject {
     }
 
     func retryReadingBlock(_ block: StructuredReadingBlock) {
-        guard let document = selectedDocument, let reading = structuredReading, document.readingPath != nil, block.canRetry else { return }
+        guard let document = selectedDocument, let reading = structuredReading, document.readingPath != nil, block.canRetranslate else { return }
         startTranslation(sourceLanguage: reading.sourceLanguage, targetLanguage: reading.targetLanguage,
-                         pages: nil, scope: .retryBlocks([block.id]))
+                         pages: nil, scope: .retry(pages: [], blocks: [block.id]))
     }
 
-    struct AddTermRequest: Identifiable { let id = UUID(); var source: String; var context = "" }
+    func retryReadingPage(_ pageNumber: Int) {
+        guard let document = selectedDocument, let reading = structuredReading, document.readingPath != nil,
+              pageNumber >= 1, pageNumber <= document.pageCount,
+              reading.selectedPages.contains(pageNumber) else { return }
+        startTranslation(sourceLanguage: reading.sourceLanguage, targetLanguage: reading.targetLanguage,
+                         pages: nil, scope: .retry(pages: [pageNumber - 1], blocks: []))
+    }
+
+    func retryAllFailedBlocks() {
+        guard let document = selectedDocument, let reading = structuredReading, document.readingPath != nil else { return }
+        let pages = Array(reading.retryablePageIndices.prefix(Self.translationBatchLimit))
+        let ids = Array(reading.retryableBlockIDs.prefix(1000))
+        guard !pages.isEmpty || !ids.isEmpty else { return }
+        startTranslation(sourceLanguage: reading.sourceLanguage, targetLanguage: reading.targetLanguage,
+                         pages: nil, scope: .retry(pages: pages, blocks: ids))
+    }
+
+    func updateReadingBlock(id: String, text: String) throws {
+        guard let repository, let document = selectedDocument else { throw BridgeError.message("文档库不可用。") }
+        guard !isWorkerBusy else { throw BridgeError.message("请等待当前任务结束后再修改译文。") }
+        let (updatedRecord, updatedReading) = try repository.updateReadingBlock(document: document, blockID: id, translatedText: text)
+        try replaceRecord(updatedRecord)
+        structuredReading = updatedReading
+        if searchPresented && !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            search()
+        }
+        statusMessage = "已保存译文修改。"
+    }
+
+    struct AddTermRequest: Identifiable {
+        let id = UUID()
+        var source: String
+        var target: String = ""
+        var context: String = ""
+        var translatedContext: String = ""
+    }
+
+    /// Zero-cost local preview of how many blocks in the open reading draft match `source`.
+    func previewTermImpact(source: String) -> (matchedBlocks: Int, protectedEditedBlocks: Int) {
+        let term = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty, let reading = structuredReading else { return (0, 0) }
+        let escaped = NSRegularExpression.escapedPattern(for: term)
+        let isLatin = term.unicodeScalars.allSatisfy { $0.isASCII }
+        let isAcronym = isLatin && term.rangeOfCharacter(from: .uppercaseLetters) != nil
+            && term.rangeOfCharacter(from: .lowercaseLetters) == nil && term.count >= 2
+        let pattern: String
+        if isLatin && term.first?.isLetter == true && term.last?.isLetter == true {
+            pattern = "\\b\(escaped)(?:s|es|ed|ing)?\\b"
+        } else {
+            pattern = escaped
+        }
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: isAcronym ? [] : [.caseInsensitive]) else {
+            return (0, 0)
+        }
+        var matched = 0, protectedEdited = 0
+        for page in reading.pages {
+            for block in page.blocks {
+                guard !["formula", "figure", "code"].contains(block.kind),
+                      block.sourceType != "page_number", block.sourceType != "native_table" else { continue }
+                let text = block.sourceText
+                let range = NSRange(text.startIndex..., in: text)
+                guard regex.firstMatch(in: text, range: range) != nil else { continue }
+                if block.editedByUser == true {
+                    protectedEdited += 1
+                } else {
+                    matched += 1
+                }
+            }
+        }
+        return (matched, protectedEdited)
+    }
 
     /// Own glossaries that suit the current draft's languages, for adding a term while reading.
     var writableGlossaries: [Glossary] {
@@ -674,6 +991,10 @@ final class AppModel: ObservableObject {
         try copy.save(root: repository.root)
         glossaries = copy
     }
+    func hasProtectedCredential(for id: UUID) -> Bool {
+        credentials?.hasProtectedEnvelope(for: id) == true
+    }
+
     func key(for service: ServiceConfiguration) async throws -> String {
         guard let credentials else { throw BridgeError.message("文档库不可用，无法读取 API Key。") }
         return try await credentials.key(for: service, saved: services.first { $0.id == service.id })

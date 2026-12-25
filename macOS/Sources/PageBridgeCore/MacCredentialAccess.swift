@@ -14,8 +14,11 @@ protocol CredentialAccess {
     func deleteKeychain(_ id: UUID, allowAuthentication: Bool) throws
 }
 
-struct MacCredentialAccess: CredentialAccess {
+@MainActor
+final class MacCredentialAccess: CredentialAccess {
     private static let ciphersuite = HPKE.Ciphersuite.P256_SHA256_AES_GCM_256
+    private static let reuseDuration: TimeInterval = 300
+    private var cachedAuth: (context: LAContext, date: Date)?
 
     private struct Envelope: Codable {
         let privateKey: Data
@@ -55,29 +58,45 @@ struct MacCredentialAccess: CredentialAccess {
         return try JSONEncoder().encode(envelope)
     }
 
+    private func decrypt(_ envelope: Envelope, for service: ServiceConfiguration, using context: LAContext) throws -> String {
+        context.interactionNotAllowed = true
+        let enclaveKey = try SecureEnclave.P256.KeyAgreement.PrivateKey(dataRepresentation: envelope.privateKey,
+                                                                        authenticationContext: context)
+        var recipient = try HPKE.Recipient(privateKey: enclaveKey, ciphersuite: Self.ciphersuite,
+                                           info: Self.contextInfo(service), encapsulatedKey: envelope.encapsulatedKey)
+        let plaintext = try recipient.open(envelope.ciphertext)
+        guard let key = String(data: plaintext, encoding: .utf8), !key.isEmpty else { throw ServiceCredentialError.unreadable }
+        return key
+    }
+
     func unlock(_ data: Data, for service: ServiceConfiguration) async throws -> String {
         guard let envelope = try? JSONDecoder().decode(Envelope.self, from: data) else { throw ServiceCredentialError.unreadable }
+        if let cached = cachedAuth, Date().timeIntervalSince(cached.date) < Self.reuseDuration {
+            if let key = try? decrypt(envelope, for: service, using: cached.context) {
+                return key
+            }
+            cached.context.invalidate()
+            cachedAuth = nil
+        }
         let context = try Self.touchIDContext()
-        defer { context.invalidate() }
         do {
             guard try await context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics,
                                                     localizedReason: "读取已保存的 API Key（\(service.provider.title)）") else {
+                context.invalidate()
                 throw ServiceCredentialError.notAuthorized
             }
         } catch {
+            context.invalidate()
             throw ServiceCredentialError.notAuthorized
         }
         try Task.checkCancellation()
-        context.interactionNotAllowed = true
         do {
-            let enclaveKey = try SecureEnclave.P256.KeyAgreement.PrivateKey(dataRepresentation: envelope.privateKey,
-                                                                            authenticationContext: context)
-            var recipient = try HPKE.Recipient(privateKey: enclaveKey, ciphersuite: Self.ciphersuite,
-                                               info: Self.contextInfo(service), encapsulatedKey: envelope.encapsulatedKey)
-            let plaintext = try recipient.open(envelope.ciphertext)
-            guard let key = String(data: plaintext, encoding: .utf8), !key.isEmpty else { throw ServiceCredentialError.unreadable }
+            let key = try decrypt(envelope, for: service, using: context)
+            cachedAuth?.context.invalidate()
+            cachedAuth = (context, Date())
             return key
         } catch {
+            context.invalidate()
             throw ServiceCredentialError.unreadable
         }
     }

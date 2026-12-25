@@ -14,14 +14,25 @@ struct AddTermSheet: View {
 
     private static let newGlossary = "new"
 
+    private var impact: (matchedBlocks: Int, protectedEditedBlocks: Int) {
+        model.previewTermImpact(source: source)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
             Text("加入术语表").font(.title2.weight(.semibold))
             if !request.context.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("所在段落（可选中复制要固定的词）").font(.caption).foregroundStyle(.secondary)
+                    Text("原文段落（可选中复制术语原文）").font(.caption).foregroundStyle(.secondary)
                     ScrollView { Text(request.context).font(.callout).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(8) }
-                        .frame(maxHeight: 110).background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 6))
+                        .frame(maxHeight: 90).background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 6))
+                }
+            }
+            if !request.translatedContext.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("当前译文（可选中复制固定译法）").font(.caption).foregroundStyle(.secondary)
+                    ScrollView { Text(request.translatedContext).font(.callout).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding(8) }
+                        .frame(maxHeight: 90).background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 6))
                 }
             }
             Form {
@@ -36,6 +47,14 @@ struct AddTermSheet: View {
                     .disabled(model.selectedDocument?.readingPath == nil || model.isWorkerBusy)
             }
             .formStyle(.columns)
+            if model.selectedDocument?.readingPath != nil, !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let preview = impact
+                let protectedNote = preview.protectedEditedBlocks > 0 ? "（自动跳过已手改的 \(preview.protectedEditedBlocks) 段）" : ""
+                Text(preview.matchedBlocks > 0
+                     ? "预计影响当前阅读稿 \(preview.matchedBlocks) 段\(protectedNote)。"
+                     : "当前阅读稿中没有需要重译的匹配段落\(protectedNote)。")
+                    .font(.caption).foregroundStyle(preview.matchedBlocks > 0 ? .blue : .secondary)
+            }
             Text("这个术语表会关联到当前文档，之后翻译和单段重试都会带上。英文按整词匹配（含常见词形变化），大写缩写区分大小写。")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if let error {
@@ -44,14 +63,16 @@ struct AddTermSheet: View {
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button(retranslate && model.selectedDocument?.readingPath != nil && !model.isWorkerBusy ? "加入并重译" : "加入", action: add)
+                let willRetranslate = retranslate && model.selectedDocument?.readingPath != nil && !model.isWorkerBusy && impact.matchedBlocks > 0
+                Button(willRetranslate ? "加入并重译（\(impact.matchedBlocks) 段）" : "加入", action: add)
                     .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
                     .disabled(source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
-        .padding(24).frame(width: 480)
+        .padding(24).frame(width: 500)
         .onAppear {
             source = request.source
+            target = request.target
             let linked = model.selectedDocument?.glossaryIDs ?? []
             glossaryID = model.writableGlossaries.first(where: { linked.contains($0.id) })?.id ?? Self.newGlossary
         }
@@ -65,7 +86,7 @@ struct AddTermSheet: View {
         do {
             let busy = model.isWorkerBusy || model.selectedDocument?.readingPath == nil
             try model.addTerm(source: source, target: target, glossaryID: glossaryID == Self.newGlossary ? nil : glossaryID,
-                              retranslate: retranslate && !busy)
+                              retranslate: retranslate && !busy && impact.matchedBlocks > 0)
             dismiss()
         } catch { self.error = error.localizedDescription }
     }

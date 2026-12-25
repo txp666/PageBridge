@@ -138,6 +138,86 @@ final class ServiceCredentialsTests: XCTestCase {
             XCTAssertNil(access.items[service.id])
         }
     }
+
+    @MainActor
+    func testKeychainModeSkipsTouchIDAndClamshellOverwriteRecoversEnvelope() async throws {
+        let access = TestCredentialAccess()
+        access.hasTouchID = true
+        var service = ServiceConfiguration.preset(.openAI)
+        service.credentialProtection = .keychain
+        let credentials = ServiceCredentials(root: root, access: access)
+        try credentials.save(service, replacing: nil, apiKey: "silent-key") {}
+        XCTAssertEqual(access.seals, 0)
+        XCTAssertEqual(access.writes, 1)
+        XCTAssertFalse(credentials.hasProtectedEnvelope(for: service.id))
+
+        let restarted = ServiceCredentials(root: root, access: access)
+        let loaded = try await restarted.key(for: service, saved: service)
+        XCTAssertEqual(loaded, "silent-key")
+        XCTAssertEqual(access.unlocks, 0)
+        XCTAssertEqual(access.seals, 0)
+
+        // Seal a profile under explicit Touch ID: clamshell mode must fail closed instead of silently downgrading.
+        var touchProfile = ServiceConfiguration.preset(.deepSeek)
+        touchProfile.credentialProtection = .touchID
+        try restarted.save(touchProfile, replacing: nil, apiKey: "sealed-key") {}
+        XCTAssertTrue(restarted.hasProtectedEnvelope(for: touchProfile.id))
+        access.hasTouchID = false
+        XCTAssertThrowsError(try restarted.save(touchProfile, replacing: touchProfile, apiKey: "clamshell-new-key") {})
+        XCTAssertTrue(restarted.hasProtectedEnvelope(for: touchProfile.id))
+        XCTAssertNil(access.items[touchProfile.id])
+
+        // Legacy .automatic profile or explicit switch to .keychain recovers cleanly in clamshell mode.
+        var autoProfile = touchProfile
+        autoProfile.credentialProtection = .automatic
+        try restarted.save(autoProfile, replacing: touchProfile, apiKey: "clamshell-new-key") {}
+        XCTAssertFalse(restarted.hasProtectedEnvelope(for: autoProfile.id))
+        XCTAssertEqual(access.items[autoProfile.id], "clamshell-new-key")
+        let afterClamshell = ServiceCredentials(root: root, access: access)
+        let clamshellKey = try await afterClamshell.key(for: autoProfile, saved: autoProfile)
+        XCTAssertEqual(clamshellKey, "clamshell-new-key")
+    }
+
+    @MainActor
+    func testExplicitMigrationFromTouchIDEnvelopeToKeychainFailsClosedOnDenial() async throws {
+        let access = TestCredentialAccess()
+        access.hasTouchID = true
+        var service = ServiceConfiguration.preset(.openAI)
+        service.credentialProtection = .touchID
+        let credentials = ServiceCredentials(root: root, access: access)
+        try credentials.save(service, replacing: nil, apiKey: "migrate-me") {}
+        XCTAssertTrue(credentials.hasProtectedEnvelope(for: service.id))
+
+        service.credentialProtection = .keychain
+        let restarted = ServiceCredentials(root: root, access: access)
+        access.failUnlock = true
+        do {
+            _ = try await restarted.key(for: service, saved: service)
+            XCTFail("Denied unlock must fail closed even when credentialProtection is .keychain")
+        } catch {}
+        XCTAssertTrue(restarted.hasProtectedEnvelope(for: service.id))
+        XCTAssertNil(access.items[service.id])
+
+        access.failUnlock = false
+        let migrated = try await restarted.key(for: service, saved: service)
+        XCTAssertEqual(migrated, "migrate-me")
+        XCTAssertFalse(restarted.hasProtectedEnvelope(for: service.id))
+        XCTAssertEqual(access.items[service.id], "migrate-me")
+
+        // If a Keychain item already exists for a .keychain profile alongside a leftover envelope,
+        // Keychain is authoritative and never resurrects the stale envelope key.
+        var leftover = ServiceConfiguration.preset(.openAI)
+        leftover.credentialProtection = .touchID
+        try restarted.save(leftover, replacing: nil, apiKey: "stale-envelope-key") {}
+        XCTAssertTrue(restarted.hasProtectedEnvelope(for: leftover.id))
+        access.items[leftover.id] = "fresh-keychain-key"
+        leftover.credentialProtection = .keychain
+        let afterRestart = ServiceCredentials(root: root, access: access)
+        let unlocksBefore = access.unlocks
+        let authoritative = try await afterRestart.key(for: leftover, saved: leftover)
+        XCTAssertEqual(authoritative, "fresh-keychain-key")
+        XCTAssertEqual(access.unlocks, unlocksBefore)
+    }
 }
 
 private enum TestError: Error { case failed }

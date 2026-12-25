@@ -25,9 +25,14 @@ public struct ReadingScrollAnchor: Equatable {
 @MainActor public protocol ReadingScrollPeer: AnyObject {
     var synchronizesScrolling: Bool { get }
     func applyAnchor(_ anchor: ReadingScrollAnchor)
+    func applyPeerAnchor(_ anchor: ReadingScrollAnchor)
     func visibleAnchor() -> ReadingScrollAnchor?
     func pageNumber(for anchor: ReadingScrollAnchor) -> Int
     func reportPage(_ number: Int)
+}
+
+public extension ReadingScrollPeer {
+    func applyPeerAnchor(_ anchor: ReadingScrollAnchor) { applyAnchor(anchor) }
 }
 
 /// Coordinates native scroll views without publishing per-pixel SwiftUI state.
@@ -58,7 +63,7 @@ public struct ReadingScrollAnchor: Equatable {
         isSynchronizing = true
         defer { isSynchronizing = false }
         for peer in peers.compactMap(\.value) where peer !== source && peer.synchronizesScrolling {
-            peer.applyAnchor(anchor)
+            peer.applyPeerAnchor(anchor)
         }
     }
     public func align() {

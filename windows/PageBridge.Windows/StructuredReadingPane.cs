@@ -20,14 +20,20 @@ internal sealed partial class StructuredReadingPane
     internal Grid View { get; } = new();
     internal ContinuousPdfPane.Anchor Position => pages.Position;
     internal int CurrentPage => pages.CurrentPage;
+    internal IReadOnlyList<string> RetryableBlockIds { get; private set; } = [];
+    internal IReadOnlyList<int> RetryablePages { get; private set; } = [];
     internal event Action? PositionChanged;
     internal event Action? PageMetadataChanged;
     internal event Action? Activated;
     internal event Action<string>? PreviewError;
     internal event Action<int, JsonArray?>? LocateRequested;
     internal event Func<string, Task>? RetryRequested;
-    /// Asks to add a term from this paragraph (its source text is passed for reference).
-    internal event Action<string>? AddTermRequested;
+    internal event Func<int, Task>? RetryPageRequested;
+    internal event Func<string, string, Task>? EditBlockRequested;
+    /// Asks to add a term from this paragraph (source text and current translated text).
+    internal event Action<string, string>? AddTermRequested;
+    /// Asks the document assistant about this paragraph (0-based page, excerpt).
+    internal event Action<int, string>? AskAssistantRequested;
 
     internal StructuredReadingPane(BackendClient backend)
     {
@@ -46,13 +52,16 @@ internal sealed partial class StructuredReadingPane
 
     internal void Clear()
     {
-        generation++; identity = documentId = ""; metadata.Clear(); pages.Clear();
+        generation++; identity = documentId = ""; RetryableBlockIds = []; RetryablePages = []; metadata.Clear(); pages.Clear();
         PageMetadataChanged?.Invoke();
     }
     internal void SetZoom(double value) => pages.SetZoom(value);
     internal void SetActive(bool value) => pages.SetActive(value);
     internal void MoveTo(ContinuousPdfPane.Anchor anchor) => pages.MoveTo(anchor);
     internal void Jump(int page) => pages.Jump(page);
+    internal void ClearSearchHits() => pages.ClearSearchHits();
+    internal void AppendSearchHits(JsonArray hits) => pages.AppendSearchHits(hits);
+    internal void RevealSearchHit(JsonNode hit) => pages.RevealSearchHit(hit);
 
     private static string Text(JsonNode? value, string key) => value?[key]?.GetValue<string>() ?? "";
     private static TextBlock Prose(string text, double size = 15, bool monospace = false)
@@ -66,6 +75,15 @@ internal sealed partial class StructuredReadingPane
     {
         string key = id + "/" + revision;
         if (identity == key) return;
+        if (documentId == id && pages.HasPages)
+        {
+            generation++;
+            identity = key;
+            metadata.Clear();
+            PageMetadataChanged?.Invoke();
+            pages.InvalidateOverlays();
+            return;
+        }
         Clear(); identity = key; documentId = id;
         try { await pages.BindAsync(id, key, page); }
         catch { identity = ""; throw; }
@@ -78,9 +96,13 @@ internal sealed partial class StructuredReadingPane
             || (Text(result, "decorationsImage") is { Length: > 0 } cached && !File.Exists(cached))
             || (Text(result, "backgroundImage") is { Length: > 0 } cachedBackground && !File.Exists(cachedBackground)))
         {
-            result = await backend.CallAsync("reading_page", new JsonObject { ["document_id"] = documentId, ["page"] = pageNumber });
+            result = await backend.CallAsync("reading_page", new JsonObject { ["document_id"] = documentId, ["page"] = pageNumber, ["include_decorations"] = false });
             if (current != generation || result is null) return null;
             metadata[pageNumber] = result;
+            if (result["retryable_block_ids"] is JsonArray retryList)
+                RetryableBlockIds = retryList.Select(item => item?.GetValue<string>() ?? "").Where(id => id.Length > 0).ToArray();
+            if (result["retryable_pages"] is JsonArray retryPageList)
+                RetryablePages = retryPageList.OfType<JsonValue>().Select(v => v.TryGetValue<int>(out var idx) ? idx : -1).Where(idx => idx >= 0).ToArray();
             PageMetadataChanged?.Invoke();
         }
         var overlay = new Canvas { Width = pageWidth, Height = pageHeight, Clip = new RectangleGeometry { Rect = new Rect(0, 0, pageWidth, pageHeight) } };
@@ -116,8 +138,9 @@ internal sealed partial class StructuredReadingPane
             {
                 if (block?["bbox"] is not JsonArray { Count: 4 } bbox || IsSourceRegion(Text(block, "kind")) != sourceRegions) continue;
                 string id = Text(block, "id");
+                bool unmaskedEdit = hasBackground && positioned is not null && !positioned.Contains(id) && block["editedByUser"]?.GetValue<bool>() == true;
                 AddBlock(overlay, block, bbox, current, pageNumber, pageWidth, pageHeight, source,
-                    hasBackground, positioned is null || (hasBackground && positioned.Contains(id)),
+                    hasBackground, positioned is null || (hasBackground && positioned.Contains(id)), unmaskedEdit,
                     result["layoutRightEdges"]?[id]?.GetValue<double>(), result["cellLayouts"]?[id]);
             }
         }
@@ -172,13 +195,23 @@ internal sealed partial class StructuredReadingPane
         var details = new StackPanel { Spacing = 20 };
         var flyout = DetailsFlyout(details);
         details.Children.Add(Prose(notice.Message, 12));
+        if (Text(result, "page_status") == "source_fallback")
+        {
+            var retryPage = new Button { Content = "重新解析本页", HorizontalAlignment = HorizontalAlignment.Left };
+            retryPage.Click += (_, _) =>
+            {
+                flyout.Hide();
+                if (current == generation && RetryPageRequested is not null) _ = RetryPageRequested(pageNumber);
+            };
+            details.Children.Add(retryPage);
+        }
         foreach (var block in UnlocatedBlocks(result))
             details.Children.Add(BlockDetails(block, null, current, pageNumber, flyout));
         return flyout;
     }
 
     private void AddBlock(Canvas overlay, JsonNode block, JsonArray bbox, int current, int pageNumber, double pageWidth, double pageHeight,
-        ImageSource source, bool hasBackground, bool positioned, double? layoutRight, JsonNode? cellLayout)
+        ImageSource source, bool hasBackground, bool positioned, bool unmaskedEdit, double? layoutRight, JsonNode? cellLayout)
     {
         double x = bbox[0]!.GetValue<double>(), y = bbox[1]!.GetValue<double>();
         double width = Math.Min(pageWidth, bbox[2]!.GetValue<double>()) - x, height = Math.Min(pageHeight, bbox[3]!.GetValue<double>()) - y;
@@ -200,10 +233,10 @@ internal sealed partial class StructuredReadingPane
             Canvas.SetLeft(original, -x); Canvas.SetTop(original, -y); crop.Children.Add(original);
             area.Children.Add(crop);
         }
-        if (kind is "text" or "heading" or "list" && status == "translated" && !string.IsNullOrWhiteSpace(translated) && positioned)
+        if (kind is "text" or "heading" or "list" && status == "translated" && !string.IsNullOrWhiteSpace(translated) && (positioned || unmaskedEdit))
         {
             var color = ReadColor(block["backgroundColor"], Colors.White);
-            if (!hasBackground) area.Background = new SolidColorBrush(color);
+            if (!hasBackground || unmaskedEdit) area.Background = new SolidColorBrush(color);
             var translatedContent = TranslatedContent(block, width, height, pageWidth, pageHeight, source, color,
                 cellLayout?["alignment"]?.GetValue<string>());
             overflow = translatedContent.Overflow;
@@ -221,7 +254,13 @@ internal sealed partial class StructuredReadingPane
         string hint = overflow ? "此段译文超出原区域，点击查看全文" : status == "source_fallback" ? "此段未译，点击查看原因或重试" : "点击查看译文与原文";
         AutomationProperties.SetName(target, KindLabel(kind) + "：" + hint); ToolTipService.SetToolTip(target, hint);
         AutomationProperties.SetAutomationId(target, "ReadingBlock-" + Text(block, "id"));
-        var flyout = DetailsFlyout(); flyout.Content = DetailsScroll(BlockDetails(block, bbox, current, pageNumber, flyout)); target.Flyout = flyout;
+        var flyout = DetailsFlyout();
+        flyout.Opening += (_, _) =>
+        {
+            if (flyout.Content is null)
+                flyout.Content = DetailsScroll(BlockDetails(block, bbox, current, pageNumber, flyout));
+        };
+        target.Flyout = flyout;
         Canvas.SetLeft(target, x); Canvas.SetTop(target, y); overlay.Children.Add(target);
     }
 
@@ -312,13 +351,86 @@ internal sealed partial class StructuredReadingPane
         var locate = new Button { Content = "定位原文", FontSize = 12 };
         locate.Click += (_, _) => { if (current != generation) return; flyout.Hide(); LocateRequested?.Invoke(pageNumber, bbox?.DeepClone() as JsonArray); };
         actions.Children.Add(locate);
+        if (!string.IsNullOrWhiteSpace(translated))
+        {
+            var copyTrans = new Button { Content = "复制译文", FontSize = 12 };
+            copyTrans.Click += (_, _) =>
+            {
+                var pkg = new global::Windows.ApplicationModel.DataTransfer.DataPackage();
+                pkg.SetText(translated);
+                global::Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(pkg);
+            };
+            actions.Children.Add(copyTrans);
+        }
+        string assistantText = (!string.IsNullOrWhiteSpace(translated) && translated.Trim() != source.Trim())
+            ? $"原文：\n{source}\n\n译文：\n{translated}"
+            : (source.Length > 0 ? source : translated);
+        if (!string.IsNullOrWhiteSpace(assistantText))
+        {
+            var askBtn = new Button { Content = "询问助手", FontSize = 12 };
+            askBtn.Click += (_, _) => { if (current != generation) return; flyout.Hide(); AskAssistantRequested?.Invoke(pageNumber, assistantText); };
+            actions.Children.Add(askBtn);
+        }
         var addTerm = new Button { Content = "加入术语…", FontSize = 12 };
         ToolTipService.SetToolTip(addTerm, "把这段里的某个词加入术语表，并重译含该词的段落");
-        addTerm.Click += (_, _) => { if (current != generation) return; flyout.Hide(); AddTermRequested?.Invoke(source); };
+        addTerm.Click += (_, _) => { if (current != generation) return; flyout.Hide(); AddTermRequested?.Invoke(source, translated); };
         actions.Children.Add(addTerm);
-        if (status == "source_fallback" || returnedSource)
+        bool canRetranslate = !IsSourceRegion(kind) && source.Trim().Length > 0;
+        if (canRetranslate)
         {
-            var retry = new Button { Content = "重试此段", FontSize = 12 };
+            var editorPanel = new StackPanel { Spacing = 8, Visibility = Visibility.Collapsed };
+            bool hasInlineMath = block["inlineMath"] is JsonArray { Count: > 0 };
+            if (hasInlineMath)
+                editorPanel.Children.Add(Prose("保留原有的行内公式占位符（[[PBM_...]]）不变，保存后自动恢复公式图像。", 12));
+            string initialEdit = hasInlineMath
+                ? (Text(block, "translatedTemplate") is { Length: > 0 } tmpl ? tmpl : Text(block, "sourceTemplate") is { Length: > 0 } srcTmpl ? srcTmpl : source)
+                : (translated.Length > 0 ? translated : source);
+            var editor = new TextBox { Text = initialEdit, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 96, MaxHeight = 220, FontSize = 14 };
+            var editError = new TextBlock { FontSize = 12, Foreground = new SolidColorBrush(Colors.Firebrick), TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
+            var editorActions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, HorizontalAlignment = HorizontalAlignment.Right };
+            var cancelEdit = new Button { Content = "取消", FontSize = 12 };
+            var saveAndAddTerm = new Button { Content = "保存并加术语…", FontSize = 12 };
+            var saveEdit = new Button { Content = "保存译文", FontSize = 12 };
+            cancelEdit.Click += (_, _) => { editorPanel.Visibility = Visibility.Collapsed; editError.Visibility = Visibility.Collapsed; };
+            async Task SaveAsync(bool openAddTerm)
+            {
+                if (current != generation) return;
+                saveEdit.IsEnabled = false;
+                saveAndAddTerm.IsEnabled = false;
+                editError.Visibility = Visibility.Collapsed;
+                try
+                {
+                    string edited = editor.Text;
+                    if (EditBlockRequested is not null) await EditBlockRequested(Text(block, "id"), edited);
+                    flyout.Hide();
+                    if (openAddTerm) AddTermRequested?.Invoke(source, edited);
+                }
+                catch (Exception error)
+                {
+                    editError.Text = error.Message;
+                    editError.Visibility = Visibility.Visible;
+                }
+                finally { if (current == generation) { saveEdit.IsEnabled = true; saveAndAddTerm.IsEnabled = true; } }
+            }
+            saveEdit.Click += async (_, _) => await SaveAsync(false);
+            saveAndAddTerm.Click += async (_, _) => await SaveAsync(true);
+            editorActions.Children.Add(cancelEdit);
+            editorActions.Children.Add(saveAndAddTerm);
+            editorActions.Children.Add(saveEdit);
+            editorPanel.Children.Add(editor);
+            editorPanel.Children.Add(editError);
+            editorPanel.Children.Add(editorActions);
+            details.Children.Add(editorPanel);
+
+            var edit = new Button { Content = "编辑译文", FontSize = 12 };
+            edit.Click += (_, _) =>
+            {
+                editorPanel.Visibility = editorPanel.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
+                if (editorPanel.Visibility == Visibility.Visible) editor.Focus(FocusState.Programmatic);
+            };
+            actions.Children.Add(edit);
+
+            var retry = new Button { Content = (status == "source_fallback" || returnedSource) ? "重试此段" : "重新翻译", FontSize = 12 };
             retry.Click += async (_, _) => { if (current != generation) return; retry.IsEnabled = false; flyout.Hide(); try { if (RetryRequested is not null) await RetryRequested(Text(block, "id")); } finally { if (current == generation) retry.IsEnabled = true; } };
             actions.Children.Add(retry);
         }

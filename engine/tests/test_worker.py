@@ -329,6 +329,7 @@ class ProviderSettingsTests(unittest.TestCase):
     def test_probe_modern_openai_uses_completion_limit(self):
         for model, effort in [("gpt-6-astra", "low"), ("gpt-6.1-sol", "low"),
                               ("gpt-6.2-astra", "low"), ("gpt-6.2-sol", "low"),
+                              ("gpt-6.3-astra", "low"),
                               ("gpt-6.1-terra", "none"), ("gpt-6-sol", "none"), ("gpt-6-luna", "none"),
                               ("gpt-7-test-model", None)]:
             service = worker.normalized_service(self.service("openAI", model=model))
@@ -361,6 +362,17 @@ class ProviderSettingsTests(unittest.TestCase):
         self.assertEqual(worker.provider_request_options(ollama), {"reasoning_effort": "none", "presence_penalty": 0, "max_tokens": 8192})
         custom = worker.normalized_service({"kind": "openai", "baseURL": "http://localhost:11434/v1", "model": "fixture", "apiKey": "fixture"})
         self.assertEqual(worker.provider_request_options(custom), {})
+
+    def test_model_client_uses_pagebridge_user_agent(self):
+        ua = worker.user_agent()
+        self.assertTrue(ua.startswith("PageBridge/"), ua)
+        service = worker.normalized_service(self.service("custom"))
+        async def check():
+            async with worker.model_client(service) as client:
+                return client.headers.get("User-Agent")
+        header = asyncio.run(check())
+        self.assertEqual(header, ua)
+        self.assertNotIn("python-httpx", header)
 
     def test_unknown_alibaba_models_keep_their_own_options(self):
         service = worker.normalized_service(self.service("alibaba", model="glm-5.3"))

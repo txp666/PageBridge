@@ -18,7 +18,7 @@ struct PDFReaderView: NSViewRepresentable {
     var zoom: Double
     var synchronizesScrolling: Bool
     let synchronizer: ReadingScrollSynchronizer
-    var searchQuery: String
+    var searchHighlights: [Int: [NSRange]] = [:]
     var workspace: ReaderWorkspace? = nil
     var documentID: UUID? = nil
 
@@ -78,8 +78,8 @@ struct PDFReaderView: NSViewRepresentable {
         private var reportedPage = 1
         private var pendingPage: Int?
         private var pageReportGeneration = 0
-        private var highlightedQuery = ""
-        private var searchWork: DispatchWorkItem?
+        private var appliedHighlights: [Int: [NSRange]] = [:]
+        private var highlightTask: Task<Void, Never>?
         private var selectionObserver: NSObjectProtocol?
         private var liveScrollObserver: NSObjectProtocol?
         private weak var annotationWorkspace: ReaderWorkspace?
@@ -128,6 +128,7 @@ struct PDFReaderView: NSViewRepresentable {
                 self.parent.workspace?.delete(annotation, in: view, documentID: id)
             }
             pdf.onAddTerm = { [weak self] text in self?.parent.workspace?.onAddTerm?(text) }
+            pdf.onAskAssistant = { [weak self] text in self?.parent.workspace?.onAskAssistant?(text) }
         }
 
         func detach() {
@@ -135,7 +136,8 @@ struct PDFReaderView: NSViewRepresentable {
             cancelSettledScroll()
             if let scrollObserver { NotificationCenter.default.removeObserver(scrollObserver) }
             scrollObserver = nil
-            searchWork?.cancel()
+            highlightTask?.cancel()
+            highlightTask = nil
             if let selectionObserver { NotificationCenter.default.removeObserver(selectionObserver) }
             selectionObserver = nil
             if let liveScrollObserver { NotificationCenter.default.removeObserver(liveScrollObserver) }
@@ -155,17 +157,15 @@ struct PDFReaderView: NSViewRepresentable {
             if openedURL != parent.url {
                 applyingChange = true
                 invalidatePageReport()
-                searchWork?.cancel()
-                searchWork = nil
+                highlightTask?.cancel()
+                highlightTask = nil
                 openedURL = parent.url
                 let document = PDFDocument(url: parent.url)
                 pdf.document = document
-                widestPage = (0..<(document?.pageCount ?? 0)).compactMap { index in
-                    document?.page(at: index).map { StructuredReadingPageGeometry.displayedCropSize(of: $0).width }
-                }.max() ?? 0
+                widestPage = StructuredReadingPageGeometry.cachedPageSizes(for: parent.url, document: document).map(\.width).max() ?? 0
                 container.errorLabel.isHidden = pdf.document != nil
                 pdf.highlightedSelections = nil
-                highlightedQuery = ""
+                appliedHighlights = [:]
                 lastWidth = 0
                 lastZoom = 0
                 lastOrigin = nil
@@ -193,23 +193,26 @@ struct PDFReaderView: NSViewRepresentable {
                         beginInitialPosition(page: parent.navigation.page)
                         layoutReader()
                     }
-                    applyAnchor(ReadingScrollAnchor(page: parent.navigation.page, fraction: 0))
                     if let box = parent.navigation.sourceBounds, box.count == 4,
-                       let target = pdf.document?.page(at: parent.navigation.page - 1) {
-                        // Coordinates describe the displayed crop box from its top-left.
-                        // For rotated pages a page jump remains reliable; avoid guessing a transform.
-                        if target.rotation % 360 == 0 {
-                            let crop = target.bounds(for: .cropBox)
-                            let region = NSRect(x: crop.minX + box[0], y: crop.maxY - box[3],
-                                                width: box[2] - box[0], height: box[3] - box[1]).intersection(crop)
-                            if !region.isEmpty {
-                                applyingChange = true
-                                pdf.go(to: region, on: target)
-                                if let selection = target.selection(for: region) { pdf.setCurrentSelection(selection, animate: true) }
-                                applyingChange = false
-                                if let anchor = visibleAnchor() { applyAnchor(anchor) }
+                       let target = pdf.document?.page(at: parent.navigation.page - 1),
+                       target.rotation % 360 == 0 {
+                        let crop = target.bounds(for: .cropBox)
+                        let region = NSRect(x: crop.minX + box[0], y: crop.maxY - box[3],
+                                            width: box[2] - box[0], height: box[3] - box[1]).intersection(crop)
+                        if !region.isEmpty {
+                            applyingChange = true
+                            pdf.go(to: region, on: target)
+                            if let selection = target.selection(for: region) { pdf.setCurrentSelection(selection, animate: true) }
+                            applyingChange = false
+                            if let anchor = visibleAnchor() {
+                                applyAnchor(anchor)
+                                if parent.synchronizesScrolling { parent.synchronizer.scrolled(anchor, from: self) }
                             }
+                        } else {
+                            applyAnchor(ReadingScrollAnchor(page: parent.navigation.page, fraction: 0))
                         }
+                    } else {
+                        applyAnchor(ReadingScrollAnchor(page: parent.navigation.page, fraction: 0))
                     }
                 }
             }
@@ -333,6 +336,12 @@ struct PDFReaderView: NSViewRepresentable {
             return pdf.convert(clip.bounds, from: clip).width
         }
 
+        func applyPeerAnchor(_ anchor: ReadingScrollAnchor) {
+            cancelInitialPosition()
+            cancelSettledScroll()
+            applyAnchorImmediately(anchor)
+        }
+
         /// Native clip scrolling preserves momentum and avoids PDFDestination relayout.
         func applyAnchor(_ anchor: ReadingScrollAnchor) {
             // A newer explicit or peer scroll supersedes the saved startup page.
@@ -374,6 +383,12 @@ struct PDFReaderView: NSViewRepresentable {
                 ? pageRect.minY + anchor.fraction * pageRect.height
                 : pageRect.maxY - anchor.fraction * pageRect.height - bounds.height
             let constrained = clip.constrainBoundsRect(bounds)
+            if hypot(clip.bounds.origin.x - constrained.origin.x, clip.bounds.origin.y - constrained.origin.y) < 0.5 {
+                lastOrigin = clip.bounds.origin
+                reportedPage = pageNumber(for: anchor)
+                lastKnownAnchor = anchor
+                return
+            }
             invalidatePageReport()
             applyingChange = true
             // No animator proxy: every source event applies its latest offset immediately.
@@ -454,19 +469,39 @@ struct PDFReaderView: NSViewRepresentable {
         }
 
         private func scheduleHighlights() {
-            let query = parent.searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard query != highlightedQuery else { return }
-            highlightedQuery = query
-            searchWork?.cancel()
-            let work = DispatchWorkItem { [weak self] in
-                guard let self, let pdf = self.container?.pdfView else { return }
-                guard !query.isEmpty else { pdf.highlightedSelections = nil; return }
-                let selections = pdf.document?.findString(query, withOptions: .caseInsensitive) ?? []
-                selections.forEach { $0.color = NSColor.systemYellow.withAlphaComponent(0.4) }
-                pdf.highlightedSelections = Array(selections.prefix(1000))
+            let highlights = parent.searchHighlights
+            guard highlights != appliedHighlights else { return }
+            appliedHighlights = highlights
+            highlightTask?.cancel()
+            guard let pdf = container?.pdfView, let document = pdf.document else { return }
+            guard !highlights.isEmpty else { pdf.highlightedSelections = nil; return }
+            let focusPage = max(1, parent.page)
+            let orderedPages = highlights.keys.sorted { abs($0 - focusPage) < abs($1 - focusPage) }
+            highlightTask = Task { @MainActor [weak self] in
+                var selections: [PDFSelection] = []
+                let color = NSColor.systemYellow.withAlphaComponent(0.4)
+                for (offset, pageNumber) in orderedPages.enumerated() {
+                    guard !Task.isCancelled, let self, self.container?.pdfView.document === document else { return }
+                    guard let ranges = highlights[pageNumber], let page = document.page(at: pageNumber - 1) else { continue }
+                    let pageLen = (page.string as NSString?)?.length ?? 0
+                    for range in ranges where range.location >= 0 && NSMaxRange(range) <= pageLen {
+                        if let selection = page.selection(for: range) {
+                            selection.color = color
+                            selections.append(selection)
+                            if selections.count >= 1_000 { break }
+                        }
+                    }
+                    if offset == 4 || selections.count >= 1_000 {
+                        self.container?.pdfView.highlightedSelections = selections
+                    }
+                    if selections.count >= 1_000 { break }
+                    if offset > 4 && offset % 8 == 0 {
+                        await Task.yield()
+                    }
+                }
+                guard !Task.isCancelled, let self, self.container?.pdfView.document === document else { return }
+                self.container?.pdfView.highlightedSelections = selections
             }
-            searchWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
         }
     }
 }
@@ -476,6 +511,7 @@ final class AnnotationPDFView: PDFView {
     var onScrollFocus: (() -> Void)?
     var onOpenAnnotation: ((PDFAnnotation) -> Void)?
     var onAddTerm: ((String) -> Void)?
+    var onAskAssistant: ((String) -> Void)?
     var onDeleteAnnotation: ((PDFAnnotation) -> Void)?
 
     private func managedAnnotation(at point: NSPoint, notesOnly: Bool = true) -> PDFAnnotation? {
@@ -513,10 +549,19 @@ final class AnnotationPDFView: PDFView {
         guard let annotation = managedAnnotation(at: convert(event.locationInWindow, from: nil), notesOnly: false) else {
             let menu = super.menu(for: event)
             let selected = currentSelection?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if let menu, onAddTerm != nil, !selected.isEmpty, selected.count <= 200 {
-                let item = NSMenuItem(title: "将选中文字加入术语表…", action: #selector(addSelectionToGlossary(_:)), keyEquivalent: "")
-                item.target = self; item.representedObject = selected
-                menu.insertItem(item, at: 0); menu.insertItem(.separator(), at: 1)
+            if let menu, !selected.isEmpty {
+                var inserted = 0
+                if onAskAssistant != nil {
+                    let ask = NSMenuItem(title: "询问文档助手…", action: #selector(askAssistantWithSelection(_:)), keyEquivalent: "")
+                    ask.target = self; ask.representedObject = selected
+                    menu.insertItem(ask, at: inserted); inserted += 1
+                }
+                if onAddTerm != nil, selected.count <= 200 {
+                    let item = NSMenuItem(title: "将选中文字加入术语表…", action: #selector(addSelectionToGlossary(_:)), keyEquivalent: "")
+                    item.target = self; item.representedObject = selected
+                    menu.insertItem(item, at: inserted); inserted += 1
+                }
+                if inserted > 0 { menu.insertItem(.separator(), at: inserted) }
             }
             return menu
         }
@@ -533,6 +578,10 @@ final class AnnotationPDFView: PDFView {
 
     @objc private func addSelectionToGlossary(_ sender: NSMenuItem) {
         if let text = sender.representedObject as? String { onAddTerm?(text) }
+    }
+
+    @objc private func askAssistantWithSelection(_ sender: NSMenuItem) {
+        if let text = sender.representedObject as? String { onAskAssistant?(text) }
     }
 
     @objc private func editManagedAnnotation(_ sender: NSMenuItem) {

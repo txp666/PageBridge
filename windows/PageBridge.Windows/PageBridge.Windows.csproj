@@ -26,6 +26,7 @@
     <PackageReference Include="Microsoft.WindowsAppSDK.InteractiveExperiences" Version="2.1.9" />
     <Content Include="Assets\PageBridge.png" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="Assets\PageBridge.ico" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <EmbeddedResource Include="..\..\engine\model-capabilities.json" LogicalName="model-capabilities.json" />
   </ItemGroup>
   <Target Name="GenerateVersionedApplicationManifest" BeforeTargets="PrepareForBuild">
     <Error Condition="$([System.Text.RegularExpressions.Regex]::IsMatch('$(PageBridgeVersion)', '^[0-9]+\.[0-9]+\.[0-9]+$')) != 'True'"
