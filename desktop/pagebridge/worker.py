@@ -243,7 +243,7 @@ class WorkerTask:
         child = None
         try:
             payload = json.dumps(self._request, ensure_ascii=False, allow_nan=False).encode("utf-8") + b"\n"
-            if len(payload) > 65536:
+            if len(payload) > 1_048_576:
                 raise AppError("翻译请求过大。")
             with self._lock:
                 if self.cancelled:

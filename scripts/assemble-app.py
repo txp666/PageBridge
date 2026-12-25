@@ -3,6 +3,7 @@ from pathlib import Path
 import json
 import os
 import plistlib
+import re
 import shutil
 import subprocess
 from bundle_profile import prune_runtime
@@ -14,8 +15,31 @@ info = json.loads((ROOT / "engine/runtime-info.json").read_text())
 profile = json.loads((ROOT / "scripts/bundle-profile.json").read_text())
 release = json.loads((ROOT / "VERSION.json").read_text())
 updates = json.loads((ROOT / "update-config.json").read_text())
+
+
+def _resolve_signing_identity():
+    explicit = os.environ.get("PAGEBRIDGE_APP_SIGNING_IDENTITY")
+    if explicit:
+        return explicit, explicit
+    if not os.environ.get("CI"):
+        try:
+            output = subprocess.run(
+                ["/usr/bin/security", "find-identity", "-v", "-p", "codesigning"],
+                check=True, capture_output=True, text=True, timeout=5,
+            ).stdout
+            for line in output.splitlines():
+                match = re.match(r'^\s*\d+\)\s+([0-9A-F]{40})\s+"(Apple Development:[^"]+)"', line)
+                if match:
+                    return match.group(1), f"{match.group(2)} ({match.group(1)[:8]}…)"
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return "-", "ad-hoc (-)"
+
+
 # A stable local signing identity lets the login Keychain recognize the app across rebuilds.
-app_identity = os.environ.get("PAGEBRIDGE_APP_SIGNING_IDENTITY") or "-"
+app_identity, app_identity_label = _resolve_signing_identity()
+sign_flags = ["--force", "--sign", app_identity] + (["--timestamp=none"] if app_identity != "-" else [])
+print(f"Signing identity: {app_identity_label}", flush=True)
 stage = app.with_name("." + app.stem + "-staging.app")
 if stage.exists():
     shutil.rmtree(stage)
@@ -117,7 +141,7 @@ if not uv_source.is_file():
     uv_source = Path(resolved_uv)
 (engine / "tools").mkdir()
 shutil.copy2(uv_source, engine / "tools/uv")
-subprocess.run(["codesign", "--force", "--sign", app_identity, str(engine / "tools/uv")], check=True, capture_output=True)
+subprocess.run(["codesign", *sign_flags, str(engine / "tools/uv")], check=True, capture_output=True)
 (engine / "runtime-info.json").write_text(json.dumps({"pythonVersion": info["pythonVersion"], "architecture": info["architecture"], "versions": info["versions"]}, indent=2))
 shutil.copy2(ROOT / "LICENSE", resources / "LICENSE")
 shutil.copy2(ROOT / "THIRD_PARTY_NOTICES.md", resources / "Third-Party-Notices.txt")
@@ -148,7 +172,7 @@ for directory, _, files in os.walk(runtime):
         with path.open("rb") as handle:
             magic = handle.read(4)
         if magic in mach_o_magic:
-            subprocess.run(["codesign", "--force", "--sign", app_identity, str(path)], check=True, capture_output=True)
+            subprocess.run(["codesign", *sign_flags, str(path)], check=True, capture_output=True)
 # Sparkle's helpers are separate code objects. Sign from the inside out, without
 # --deep signing, preserving the downloader's own entitlement metadata.
 print("Signing Sparkle framework and update helpers…", flush=True)
@@ -158,12 +182,12 @@ for helper in (sparkle_version / "XPCServices/Installer.xpc",
                sparkle_version / "Autoupdate", sparkle_version / "Updater.app"):
     if not helper.exists():
         raise RuntimeError("Sparkle update helper is missing: " + helper.name)
-    command = ["codesign", "--force", "--sign", app_identity]
+    command = ["codesign", *sign_flags]
     if helper.name == "Downloader.xpc":
         command.append("--preserve-metadata=entitlements")
     subprocess.run(command + [str(helper)], check=True, capture_output=True)
-subprocess.run(["codesign", "--force", "--sign", app_identity, str(sparkle)], check=True, capture_output=True)
-subprocess.run(["codesign", "--force", "--sign", app_identity, str(stage)], check=True)
+subprocess.run(["codesign", *sign_flags, str(sparkle)], check=True, capture_output=True)
+subprocess.run(["codesign", *sign_flags, str(stage)], check=True)
 subprocess.run(["codesign", "--verify", "--deep", "--strict", str(stage)], check=True)
 if app.exists():
     shutil.rmtree(app)

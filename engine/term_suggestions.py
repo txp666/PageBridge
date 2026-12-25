@@ -172,11 +172,41 @@ async def suggest(request, events):
     payload.update(provider_request_options(service))
     payload.setdefault(token_limit_key(service), 8192)
     async with model_client(service) as client:
-        response = await client.post(service["baseURL"] + "/chat/completions", json=payload,
-                                     headers={"Authorization": "Bearer " + service["apiKey"]})
-        if 300 <= response.status_code < 400:
-            raise SuggestionError("服务返回了重定向，请使用最终服务的 Base URL。")
-        response.raise_for_status()
+        import asyncio
+        import httpx
+        from rate_limit import RETRYABLE_STATUSES, RateLimitCoordinator, SERVER_ERROR_BACKOFFS
+        limiter = RateLimitCoordinator()
+        rate_limit_attempts = 0
+        server_attempts = 0
+        waited_cooldown = 0.0
+        while True:
+            if limiter.cooldown_until > waited_cooldown:
+                waited_cooldown = await limiter.wait_turn_async()
+            try:
+                response = await client.post(service["baseURL"] + "/chat/completions", json=payload,
+                                             headers={"Authorization": "Bearer " + service["apiKey"]})
+                if 300 <= response.status_code < 400:
+                    raise SuggestionError("服务返回了重定向，请使用最终服务的 Base URL。")
+                response.raise_for_status()
+                break
+            except httpx.HTTPStatusError as error:
+                status = error.response.status_code
+                if status == 429:
+                    if rate_limit_attempts >= 4 or not limiter.record_429(error.response.headers, rate_limit_attempts):
+                        raise
+                    rate_limit_attempts += 1
+                    continue
+                if status not in RETRYABLE_STATUSES or server_attempts >= len(SERVER_ERROR_BACKOFFS):
+                    raise
+                delay = limiter.jittered_backoff(SERVER_ERROR_BACKOFFS[server_attempts])
+                server_attempts += 1
+                await asyncio.sleep(delay)
+            except (httpx.ConnectError, httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError):
+                if server_attempts >= len(SERVER_ERROR_BACKOFFS):
+                    raise
+                delay = limiter.jittered_backoff(SERVER_ERROR_BACKOFFS[server_attempts])
+                server_attempts += 1
+                await asyncio.sleep(delay)
         if len(response.content) > 2_000_000:
             raise SuggestionError("模型返回内容过长，请重试。")
         try:

@@ -471,6 +471,176 @@ class StructuredReadingTests(unittest.TestCase):
             with self.assertRaises(AppError):
                 structured.read_artifact(event["readingPath"], self.doc)
 
+    def test_committed_artifact_cache_and_optional_decorations_omission(self):
+        structured._ARTIFACT_CACHE.clear()
+        self.addCleanup(structured._ARTIFACT_CACHE.clear)
+        attempt, event, artifact = self.prepare()
+        decoration = dict(commands=[dict(op="M", points=[20, 20]), dict(op="L", points=[100, 20])],
+                          width=.6, dash=[], dashPhase=0, lineCap=0, lineJoin=0, color=[0, 0, 0], opacity=1)
+        artifact["pages"][0]["decorations"] = [decoration]
+        self.save_modified(event, artifact)
+        self.store.commit_result(self.doc["id"], attempt, event)
+        real_read = structured.read_artifact
+        calls = 0
+
+        def counting_read(path, doc):
+            nonlocal calls
+            calls += 1
+            return real_read(path, doc)
+
+        with mock.patch.object(structured, "read_artifact", side_effect=counting_read):
+            first = structured.page_result(self.store, dict(document_id=self.doc["id"], page=1, include_decorations=False))
+            second = structured.page_result(self.store, dict(document_id=self.doc["id"], page=1, include_decorations=False))
+        self.assertEqual(calls, 1)
+        self.assertEqual(first["decorations"], [])
+        self.assertEqual(second["decorations"], [])
+        self.assertIsNotNone(first["decorationsImage"])
+
+    def test_update_reading_block_edits_plain_and_inline_math_and_preserves_backgrounds(self):
+        attempt, event, artifact = self.prepare(partial=True)
+        with pymupdf.open(self.doc["input_path"]) as pdf:
+            png = pdf[1].get_pixmap(matrix=pymupdf.Matrix(.2, .2)).tobytes("png")
+        staged_bg = Path(event["readingPath"]).with_name("background-2.png")
+        staged_bg.write_bytes(png)
+        token = "[[PBM_test_0001]]"
+        artifact["pages"][0].update(backgroundSHA256=sha256(staged_bg), backgroundBlocks=["p2-b1"])
+        artifact["pages"][0]["blocks"][0].update(
+            inlineMath=[dict(token=token, latex="x^2", bbox=[40, 20, 55, 30])],
+            sourceTemplate=f"Source {token}", translatedTemplate=f"译文 {token}",
+        )
+        self.save_modified(event, artifact)
+        committed = self.store.commit_result(self.doc["id"], attempt, event)
+        before_page = structured.page_result(self.store, dict(document_id=self.doc["id"], page=1))
+        self.assertEqual(before_page["retryable_block_ids"], ["p2-b2"])
+
+        # Missing formula marker is rejected.
+        with self.assertRaisesRegex(AppError, "占位符"):
+            structured.update_reading_block(self.store, self.doc["id"], "p2-b1", "缺少公式的手动译文")
+
+        # Valid inline-math template update preserves markers and expands LaTeX.
+        updated_doc = structured.update_reading_block(self.store, self.doc["id"], "p2-b1", f"手动润色 {token}")
+        self.assertNotEqual(updated_doc["reading_path"], committed["reading_path"])
+        edited_page = structured.page_result(self.store, dict(document_id=self.doc["id"], page=1))
+        self.assertEqual(edited_page["blocks"][0]["translatedTemplate"], f"手动润色 {token}")
+        self.assertEqual(edited_page["blocks"][0]["translatedText"], "手动润色 $x^2$")
+        self.assertTrue(edited_page["blocks"][0]["editedByUser"])
+        self.assertEqual(Path(edited_page["backgroundImage"]).read_bytes(), png)
+
+        # Editing the fallback table block clears failed status and retryable_block_ids.
+        completed_doc = structured.update_reading_block(self.store, self.doc["id"], "p2-b2", "手动翻译表格")
+        self.assertEqual(completed_doc["status"], "completed")
+        self.assertEqual(completed_doc["reading_failed_blocks"], 0)
+        final_page = structured.page_result(self.store, dict(document_id=self.doc["id"], page=1))
+        self.assertEqual(final_page["retryable_block_ids"], [])
+
+    def test_snapshot_exposes_parse_failed_pages_and_persists_legacy_layouts(self):
+        import bridge
+        from pagebridge import glossaries, reading
+        attempt, event, artifact = self.prepare(partial=True)
+        artifact["selectedPages"] = [1, 2]
+        artifact["pages"].insert(0, {
+            "pageNumber": 1, "width": 400, "height": 500, "status": "source_fallback",
+            "parseFailed": True, "error": "本页解析未完成", "blocks": [],
+        })
+        artifact["pages"][1]["blocks"][0]["bbox"] = [25, 20, 75, 55]
+        artifact["pages"][1]["blocks"][1].update(kind="text", bbox=[76, 20, 200, 55])
+        with pymupdf.open(self.doc["input_path"]) as pdf:
+            png = pdf[1].get_pixmap(matrix=pymupdf.Matrix(.2, .2)).tobytes("png")
+        staged_bg = Path(event["readingPath"]).with_name("background-2.png")
+        staged_bg.write_bytes(png)
+        artifact["pages"][1].update(backgroundSHA256=sha256(staged_bg), backgroundBlocks=["p2-b1"])
+        artifact["pages"][1].pop("layoutRightEdges", None)
+        event["selectedPages"] = [1, 2]
+        self.save_modified(event, artifact)
+        committed = self.store.commit_result(self.doc["id"], attempt, event)
+
+        page_data = structured.page_result_for_doc(self.store.root, committed, dict(document_id=self.doc["id"], page=1), lock_fn=bridge.library_lock)
+        self.assertEqual(page_data["retryable_pages"], [0])
+        self.assertEqual(page_data["retryable_block_ids"], ["p2-b2"])
+        # Legacy layout measurement should be persisted to immutable layout-cache.json sidecar, leaving reading.json untouched.
+        fresh_store = DocumentStore(self.store.root)
+        reloaded_doc = fresh_store.get(self.doc["id"])
+        self.assertEqual(reloaded_doc["reading_sha256"], committed["reading_sha256"])
+        sidecar_path = Path(reloaded_doc["reading_path"]).with_name("layout-cache.json")
+        self.assertTrue(sidecar_path.is_file())
+        sidecar_json = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        self.assertIn("2", sidecar_json["layoutRightEdges"])
+        # Hydrated snapshot reports layoutRightEdges on page 2 without re-persisting.
+        _, hydrated_art = structured.committed_artifact_for_doc(self.store.root, reloaded_doc)
+        self.assertIn("layoutRightEdges", hydrated_art["pages"][1])
+
+        # Manually editing a previously source_fallback prose block over native PDF text regenerates backgroundBlocks.
+        edited_doc = structured.update_reading_block(fresh_store, self.doc["id"], "p2-b2", "手动补译正文段落")
+        edited_page = structured.page_result(fresh_store, dict(document_id=self.doc["id"], page=1))
+        self.assertIn("p2-b2", edited_page["backgroundBlocks"])
+
+        # Real bridge.dispatch("search_document") works across original, translated, and dual modes without NameError.
+        for search_mode in ("original", "translated", "dual"):
+            dispatched = bridge.dispatch({
+                "action": "search_document", "document_id": self.doc["id"],
+                "query": "手动补译" if search_mode == "translated" else "page",
+                "start_page": 0, "mode": search_mode,
+            }, self.store.root)
+            self.assertEqual(dispatched["reading_sha256"], edited_doc["reading_sha256"])
+            if search_mode == "translated":
+                self.assertEqual(len(dispatched["translation_hits"]), 1)
+                self.assertEqual(dispatched["translation_hits"][0]["page"], 1)
+
+        # Preview term impact RPC counts eligible vs editedByUser blocks accurately.
+        impact_unmodified = bridge.dispatch({"action": "preview_term_impact", "document_id": self.doc["id"], "term": "Source"}, self.store.root)
+        self.assertEqual(impact_unmodified["matched_blocks"], 1)
+        self.assertEqual(impact_unmodified["protected_edited_blocks"], 0)
+        impact_edited = bridge.dispatch({"action": "preview_term_impact", "document_id": self.doc["id"], "term": "MIN"}, self.store.root)
+        self.assertEqual(impact_edited["matched_blocks"], 0)
+        self.assertEqual(impact_edited["protected_edited_blocks"], 1)
+
+        # Draft-aware Paper Assistant falls back to reading.json on a scanned/blank-text PDF.
+        from pagebridge import assistant
+        blank_pdf = self.store.root.parent / "scan-only.pdf"
+        scan_doc = pymupdf.open()
+        scan_doc.new_page(width=400, height=500)
+        scan_doc.save(blank_pdf)
+        scan_doc.close()
+        imported_scan = fresh_store.import_pdf(str(blank_pdf))
+        scan_att, scan_dir = fresh_store.new_attempt(imported_scan["id"])
+        scan_reading = scan_dir / "result" / "reading.json"
+        scan_reading.parent.mkdir(parents=True)
+        scan_art = {
+            "schemaVersion": 1, "artifactType": structured.ARTIFACT_TYPE,
+            "sourceSHA256": imported_scan["input_sha256"], "pageCount": 1, "selectedPages": [1],
+            "sourceLanguage": "en", "targetLanguage": "zh", "status": "completed", "model": "m",
+            "pages": [{"pageNumber": 1, "width": 400, "height": 500, "status": "completed",
+                       "blocks": [{"id": "s1-b1", "kind": "text", "sourceText": "OCR scanned motor specification.",
+                                   "translatedText": "扫描件电机规格。", "status": "translated", "bbox": [20, 20, 200, 60]}]}],
+        }
+        scan_reading.write_text(json.dumps(scan_art), encoding="utf-8")
+        scan_manifest = scan_reading.with_name("manifest.json")
+        scan_manifest.write_text(json.dumps({
+            "protocolVersion": 1, "jobId": imported_scan["id"], "attemptId": scan_att,
+            "artifactType": structured.ARTIFACT_TYPE, "sourceSHA256": imported_scan["input_sha256"],
+            "sourcePages": 1, "readingSHA256": sha256(scan_reading), "selectedPages": [1],
+            "sourceLanguage": "en", "targetLanguage": "zh", "status": "completed",
+        }), encoding="utf-8")
+        fresh_store.commit_result(imported_scan["id"], scan_att, {
+            "type": "result", "jobId": imported_scan["id"], "attemptId": scan_att,
+            "artifactType": structured.ARTIFACT_TYPE, "readingPath": str(scan_reading),
+            "manifestPath": str(scan_manifest), "readingSHA256": sha256(scan_reading),
+            "selectedPages": [1], "status": "completed",
+        })
+        ctx = assistant.build_context(fresh_store, {"document_id": imported_scan["id"], "mode": "paper", "page": 0, "question": "motor"})
+        self.assertEqual(len(ctx["evidence"]), 1)
+        self.assertIn("OCR scanned motor specification.", ctx["evidence"][0]["text"])
+
+        # 4-tier glossary compilation preserves user terms over built-in overflow.
+        gstore = glossaries.GlossaryStore(self.store.root, Path(__file__).resolve().parents[2] / "engine" / "glossaries")
+        user_g = gstore.create("我的专业词库", "servo motor = 自定义伺服电机\nrare user term = 罕见自定义词")
+        builtin_ids = [g["id"] for g in gstore.builtin[:2]]
+        compiled = gstore.compile_for_text(builtin_ids + [user_g["id"]], document_text="The servo motor runs smoothly.", max_chars=200, max_entries=10)
+        self.assertIn("servo motor = 自定义伺服电机", compiled["text"])
+        self.assertIn("rare user term = 罕见自定义词", compiled["text"])
+        self.assertGreater(compiled["dropped_builtin_entries"], 0)
+        self.assertIsNotNone(compiled["warning"])
+
     def test_post_commit_tampering_is_not_silently_read(self):
         attempt, event, _ = self.prepare()
         result = self.store.commit_result(self.doc["id"], attempt, event)

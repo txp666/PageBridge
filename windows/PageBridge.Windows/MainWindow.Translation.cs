@@ -7,6 +7,7 @@ namespace PageBridge.Windows;
 public sealed partial class MainWindow
 {
     private const int TranslationBatchLimit = 50;
+    private const int SingleBatchPageLimit = 12;
     private sealed record TranslationChoice(string Source, string Target, string? Pages, IReadOnlyList<string>? GlossaryIds = null,
         bool Append = false, bool TranslateTables = true, bool AutomaticallyContinue = false, int? ParseWorkers = null);
     private readonly Button exportCancel = new() { Content = "取消导出", FontSize = 11, MinHeight = 0, Height = 24, Padding = new Thickness(8, 1, 8, 1), Visibility = Visibility.Collapsed };
@@ -26,8 +27,11 @@ public sealed partial class MainWindow
         var target = LanguagesPicker(initial?.Target ?? Text(selected, "target_language"));
         int pageTotal = (int)page.Maximum;
         var range = new ComboBox { Width = 175, HorizontalAlignment = HorizontalAlignment.Right };
-        range.Items.Add(new ComboBoxItem { Content = "全部页面", IsEnabled = pageTotal <= TranslationBatchLimit });
-        range.Items.Add("指定页面"); range.SelectedIndex = initial?.Pages is null && pageTotal <= TranslationBatchLimit ? 0 : 1;
+        range.Items.Add(new ComboBoxItem { Content = "全部页面", IsEnabled = true });
+        range.Items.Add("指定页面");
+        var draftPages = selected?["reading_pages"]?.AsArray().Select(n => n?.GetValue<int>() ?? 0).ToHashSet() ?? new HashSet<int>();
+        bool resumeExistingLarge = initial is null && pageTotal > TranslationBatchLimit && draftPages.Count > 0 && draftPages.Count < pageTotal;
+        range.SelectedIndex = initial?.Pages is not null || resumeExistingLarge ? 1 : 0;
         var pages = new TextBox { PlaceholderText = "例如 1-5, 8, 12-16", Width = 235, Text = initial?.Pages ?? "" };
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(pages, "页码");
         var panel = new StackPanel { Spacing = 18, Width = 440 };
@@ -38,13 +42,18 @@ public sealed partial class MainWindow
         }
         panel.Children.Add(Field("源语言", source)); panel.Children.Add(Field("目标语言", target)); panel.Children.Add(Field("翻译范围", range));
         var pageRow = Field("页码", pages); pageRow.Visibility = range.SelectedIndex == 1 ? Visibility.Visible : Visibility.Collapsed; panel.Children.Add(pageRow);
-        range.SelectionChanged += (_, _) => pageRow.Visibility = range.SelectedIndex == 1 ? Visibility.Visible : Visibility.Collapsed;
+        var progressiveHint = new TextBlock { Text = "大文档将自动分批渐进出稿：首批 4–8 页优先完成立即可读，后续批次自动续译保存。", FontSize = 11, Opacity = .65, TextWrapping = TextWrapping.Wrap, Visibility = range.SelectedIndex == 0 && pageTotal > SingleBatchPageLimit ? Visibility.Visible : Visibility.Collapsed };
+        panel.Children.Add(progressiveHint);
+        range.SelectionChanged += (_, _) =>
+        {
+            pageRow.Visibility = range.SelectedIndex == 1 ? Visibility.Visible : Visibility.Collapsed;
+            progressiveHint.Visibility = range.SelectedIndex == 0 && pageTotal > SingleBatchPageLimit ? Visibility.Visible : Visibility.Collapsed;
+        };
         // Appending keeps the draft and its languages; only pages not yet translated are added.
-        var draftPages = selected?["reading_pages"]?.AsArray().Select(n => n?.GetValue<int>() ?? 0).ToHashSet() ?? new HashSet<int>();
         var append = new CheckBox { Content = $"追加到现有阅读稿（保留已译的 {draftPages.Count} 页）", IsChecked = initial?.Append ?? true, FontSize = 13 };
         if (pageTotal > TranslationBatchLimit)
         {
-            panel.Children.Add(new TextBlock { Text = $"每批最多 {TranslationBatchLimit} 页，保存后可继续追加。", FontSize = 11, Opacity = .65 });
+            panel.Children.Add(new TextBlock { Text = "指定页码仅翻译所选范围；页数较多时自动分批渐进出稿。", FontSize = 11, Opacity = .65 });
             int first = Enumerable.Range(1, pageTotal).FirstOrDefault(number => !draftPages.Contains(number));
             if (first > 0)
             {
@@ -52,15 +61,14 @@ public sealed partial class MainWindow
                 int nextTranslated = Enumerable.Range(first, last - first + 1).FirstOrDefault(draftPages.Contains);
                 if (nextTranslated > 0) last = nextTranslated - 1;
                 string batch = first == last ? first.ToString() : $"{first}-{last}";
-                var next = new HyperlinkButton { Content = $"选下一批（{batch}）", Padding = new Thickness(0) };
+                var next = new HyperlinkButton { Content = $"选下一批未译页（{batch}）", Padding = new Thickness(0) };
                 next.Click += (_, _) => { append.IsChecked = true; range.SelectedIndex = 1; pages.Text = batch; };
                 panel.Children.Add(next);
-                if (initial is null) pages.Text = batch;
+                if (initial is null && resumeExistingLarge) pages.Text = batch;
             }
             else if (initial is null) append.IsChecked = false;
         }
         var appendRow = new StackPanel { Children = { append } };
-        var automatic = new CheckBox { Content = "自动完成后续未译页", IsChecked = initial?.AutomaticallyContinue ?? false, FontSize = 13 };
         var parseWorkers = new ComboBox { Width = 175, HorizontalAlignment = HorizontalAlignment.Right };
         parseWorkers.Items.Add("自动（最多 3 路）");
         for (int count = 1; count <= 8; count++) parseWorkers.Items.Add($"{count} 路");
@@ -86,7 +94,6 @@ public sealed partial class MainWindow
             }
         }
         panel.Children.Add(appendRow);
-        if (pageTotal > TranslationBatchLimit) panel.Children.Add(automatic);
         panel.Children.Add(Field("MinerU 并行解析", parseWorkers));
         panel.Children.Add(new TextBlock { Text = "Apple M5 Pro 样本实测，1–3 路中 3 路最快。公式密集页可按文档试用不同路数。", FontSize = 11, Opacity = .65, TextWrapping = TextWrapping.Wrap });
         panel.Children.Add(tables);
@@ -128,8 +135,15 @@ public sealed partial class MainWindow
         }
         void Summarize()
         {
-            var names = chosenIds.Select(id => Text(all.FirstOrDefault(g => Text(g, "id") == id), "name")).Where(n => n != "").ToList();
+            var selectedGlossaries = chosenIds.Select(id => all.FirstOrDefault(g => Text(g, "id") == id)).OfType<JsonObject>().ToList();
+            var names = selectedGlossaries.Select(g => Text(g, "name")).Where(n => n != "").ToList();
             glossaryButton.Content = names.Count == 0 ? "不使用术语表" : names.Count == 1 ? names[0] : $"{names[0]} 等 {names.Count} 个";
+            int totalEntries = selectedGlossaries.Sum(g => g["entries"]?.GetValue<int>() ?? 0);
+            int hidden = all.Count - all.Where(Fits).Count();
+            string baseNote = "可选多个，同一术语以“我的术语表”为准。" + (hidden > 0 ? $"{hidden} 个术语表的语言对不适用于当前语言，已隐藏。" : "");
+            if (totalEntries > 5000)
+                baseNote += $" 已选共 {totalEntries} 条术语，翻译时将优先保留正文命中项与“我的术语表”。";
+            glossaryNote.Text = baseNote;
         }
         source.SelectionChanged += (_, _) => RefreshGlossaries(); target.SelectionChanged += (_, _) => RefreshGlossaries();
         UpdateAppend(); RefreshGlossaries();
@@ -153,7 +167,6 @@ public sealed partial class MainWindow
             error.Text = "";
             if ((string)((ComboBoxItem)source.SelectedItem).Tag == (string)((ComboBoxItem)target.SelectedItem).Tag) error.Text = "源语言和目标语言需要不同。";
             bool appending = HasReading && range.SelectedIndex == 1 && append.IsChecked == true;
-            string batchError = $"每批最多翻译 {TranslationBatchLimit} 页，请选择页码分批翻译。";
             if (error.Text == "" && range.SelectedIndex == 1)
             {
                 var wanted = new HashSet<int>();
@@ -169,19 +182,18 @@ public sealed partial class MainWindow
                     {
                         if (appending && draftPages.Contains(number)) continue;
                         wanted.Add(number);
-                        if (wanted.Count > TranslationBatchLimit) { error.Text = batchError; break; }
                     }
                     if (error.Text != "") break;
                 }
                 if (error.Text == "" && wanted.Count == 0) error.Text = "这些页已在阅读稿中，请选择尚未翻译的页。";
             }
-            else if (error.Text == "" && pageTotal > TranslationBatchLimit) error.Text = batchError;
             args.Cancel = error.Text != "";
             if (args.Cancel) scroll.ChangeView(null, scroll.ScrollableHeight, null);
         };
         TranslationChoice Current() => new(Code(source), Code(target), range.SelectedIndex == 1 ? pages.Text.Trim() : null,
             chosenIds.ToList(), HasReading && range.SelectedIndex == 1 && append.IsChecked == true, chosenTables,
-            automatic.IsChecked == true, parseWorkers.SelectedIndex > 0 ? parseWorkers.SelectedIndex : null);
+            false,
+            parseWorkers.SelectedIndex > 0 ? parseWorkers.SelectedIndex : null);
         // Dialogs cannot stack: managing closes this one, then reopens it with the same choices.
         bool managing = false;
         manage.Click += (_, _) => { managing = true; dialog.Hide(); };
@@ -195,12 +207,20 @@ public sealed partial class MainWindow
         return result == ContentDialogResult.Primary ? Current() : null;
     }
 
-    // The engine rebuilds the PDF from the current reading draft; the save dialog comes first.
+    // The engine rebuilds the PDF or Markdown from the current reading draft; the save dialog comes first.
     private async Task ExportTranslationAsync(string kind)
     {
         if (!ReadingExportAvailable) return;
-        string id = Text(selected, "id"), name = Path.GetFileNameWithoutExtension(Text(selected, "name")) + (kind == "bilingual" ? "-双语" : "-译文");
-        if (await PickSavePathAsync(name, "PDF 文档", ".pdf") is not { } path || !ReadingExportAvailable) return;
+        bool isMarkdown = kind is "markdown_translated" or "markdown_bilingual";
+        string suffix = kind switch
+        {
+            "bilingual_side_by_side" => "-并排双语",
+            "bilingual" => "-交错双语",
+            "markdown_bilingual" => "-双语",
+            _ => "-译文"
+        };
+        string id = Text(selected, "id"), name = Path.GetFileNameWithoutExtension(Text(selected, "name")) + suffix;
+        if (await PickSavePathAsync(name, isMarkdown ? "Markdown 文档" : "PDF 文档", isMarkdown ? ".md" : ".pdf") is not { } path || !ReadingExportAvailable) return;
         using var cancellation = new CancellationTokenSource();
         exportCancellation = cancellation; UpdateDocumentState();
         exportCancel.Visibility = Visibility.Visible; progress.Visibility = Visibility.Visible; progress.IsIndeterminate = true;
@@ -214,7 +234,7 @@ public sealed partial class MainWindow
                 var message = Text(evt, "message"); if (message != "") status.Text = message;
             }), cancellation.Token);
             var message = Text(result, "message");
-            status.Text = message.Length > 0 ? message : "PDF 已导出到 " + path;
+            status.Text = message.Length > 0 ? message : (isMarkdown ? "Markdown 已导出到 " : "PDF 已导出到 ") + path;
         }
         catch (OperationCanceledException) { status.Text = "导出已取消。"; }
         finally

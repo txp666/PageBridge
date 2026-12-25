@@ -2,6 +2,13 @@ import Foundation
 import Network
 
 public enum ServiceConnectionTester {
+    public static var userAgent: String {
+        let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolved = (version?.isEmpty == false) ? version! : "0.8.0"
+        return "PageBridge/\(resolved) (macOS)"
+    }
+
     public static func test(service: ServiceConfiguration, apiKey: String) async throws -> String {
         let request = try testRequest(service: service, apiKey: apiKey)
         let data = try await perform(request, service: service)
@@ -30,6 +37,7 @@ public enum ServiceConnectionTester {
         var request = URLRequest(url: try service.modelsURL())
         request.httpMethod = "GET"
         request.timeoutInterval = min(service.timeoutSeconds, 30)
+        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if service.kind == .openAI { request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
         return request
@@ -54,6 +62,7 @@ public enum ServiceConnectionTester {
         request.httpMethod = "POST"
         request.timeoutInterval = service.timeoutSeconds
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if service.kind == .openAI { request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
         var body: [String: Any] = ["model": service.model, "messages": messages, "stream": false]
@@ -121,7 +130,7 @@ public enum ServiceConnectionTester {
               let entries = response[kind == .ollama ? "models" : "data"] as? [[String: Any]], entries.count <= 10_000 else {
             throw ServiceConnectionError.invalidResponse
         }
-        let nonChatTerms = ["embedding", "rerank", "tts", "whisper", "transcrib", "audio", "realtime", "image", "dall-e", "sora", "moderation", "babbage", "davinci", "search"]
+        let nonChatTerms = ["embedding", "rerank", "tts", "whisper", "transcrib", "audio", "realtime", "image", "dall-e", "sora", "moderation", "babbage", "davinci", "-search"]
         let identifiers = entries.compactMap { entry -> String? in
             guard let raw = (entry[kind == .ollama ? "name" : "id"] ?? entry["model"]) as? String else { return nil }
             let id = raw.trimmingCharacters(in: .whitespacesAndNewlines)

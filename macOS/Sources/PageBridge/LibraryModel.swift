@@ -36,7 +36,7 @@ final class LibraryModel: ObservableObject {
         state.filteredDocuments(documents, filter: filter, query: searchQuery, sort: sortOrder)
     }
     func count(_ filter: LibraryFilter, documents: [DocumentRecord]) -> Int {
-        state.filteredDocuments(documents, filter: filter).count
+        state.countDocuments(documents, filter: filter)
     }
     func isTrashed(id: UUID) -> Bool { state.metadata(for: id).trashedAt != nil }
     func isFavorite(id: UUID) -> Bool { state.metadata(for: id).isFavorite }

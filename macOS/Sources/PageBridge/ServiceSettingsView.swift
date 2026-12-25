@@ -30,6 +30,8 @@ struct ServiceSettingsView: View {
     @State private var pendingAction: (() -> Void)?
     @State private var discardPresented = false
     @State private var deletePresented = false
+    @State private var saving = false
+    @State private var saveRevision = UUID()
 
     private var dirty: Bool { isNew || draft != baseline || !apiKey.isEmpty }
     private var canReuseSavedKey: Bool {
@@ -43,6 +45,16 @@ struct ServiceSettingsView: View {
         canReuseSavedKey ? "留空沿用此配置的密钥。输入新密钥可替换。" : "请填写此服务的 API Key。"
     }
 
+    private var credentialProtectionBinding: Binding<CredentialProtection> {
+        Binding(
+            get: {
+                if draft.credentialProtection != .automatic { return draft.credentialProtection }
+                return model.hasProtectedCredential(for: draft.id) ? .touchID : .keychain
+            },
+            set: { draft.credentialProtection = $0 }
+        )
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             header
@@ -50,6 +62,7 @@ struct ServiceSettingsView: View {
             HStack(alignment: .top, spacing: 0) {
                 profiles
                     .frame(width: 205)
+                    .disabled(saving)
                 Divider()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 18) {
@@ -68,7 +81,7 @@ struct ServiceSettingsView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
-        .interactiveDismissDisabled(dirty || testing || discovering)
+        .interactiveDismissDisabled(dirty || testing || discovering || saving)
         .onAppear {
             guard !initialized else { return }
             initialized = true
@@ -252,6 +265,13 @@ struct ServiceSettingsView: View {
                             .accessibilityLabel(showKey ? "隐藏 API Key" : "显示 API Key")
                     }
                 }
+                field("密钥保护", hint: "登录钥匙串在系统解锁后可静默使用；Touch ID 每次启动应用首次使用时需验证指纹。") {
+                    Picker("密钥保护", selection: credentialProtectionBinding) {
+                        Text(CredentialProtection.keychain.title).tag(CredentialProtection.keychain)
+                        Text(CredentialProtection.touchID.title).tag(CredentialProtection.touchID)
+                    }
+                    .labelsHidden().pickerStyle(.menu)
+                }
             }
             Divider()
             DisclosureGroup(isExpanded: $advanced) {
@@ -405,20 +425,22 @@ struct ServiceSettingsView: View {
                           systemImage: dirty ? "circle.fill" : "lock")
                         .foregroundStyle(.secondary)
                 }
+                Text(RuntimeIdentity.current().compactLine)
+                    .font(.system(size: 10)).foregroundStyle(.tertiary).lineLimit(1)
             }
             .font(.system(size: 11))
             .frame(maxWidth: .infinity, alignment: .leading)
             Button(role: .destructive) { deletePresented = true } label: { Image(systemName: "trash") }
-                .disabled(isNew || model.services.count <= 1)
+                .disabled(saving || isNew || model.services.count <= 1)
                 .help("删除服务配置")
             Button("重置") {
                 if isNew, let service = model.activeService ?? model.services.first { load(service) }
                 else { load(baseline) }
             }
-            .disabled(!dirty)
+            .disabled(saving || !dirty)
             Button(draft.id == model.activeServiceID ? "保存配置" : "保存并使用") { save() }
                 .buttonStyle(.borderedProminent)
-                .disabled(discovering || testing || !canUseAPIKey)
+                .disabled(discovering || testing || saving || !canUseAPIKey)
                 .keyboardShortcut("s", modifiers: .command)
         }
         .controlSize(.large)
@@ -431,6 +453,7 @@ struct ServiceSettingsView: View {
     }
 
     private func guarded(_ action: @escaping () -> Void) {
+        guard !saving else { return }
         if dirty { pendingAction = action; discardPresented = true }
         else { action() }
     }
@@ -460,6 +483,7 @@ struct ServiceSettingsView: View {
         invalidateTest(); invalidateModels()
         var service = ServiceConfiguration.preset(provider)
         service.name = uniqueName(service.name)
+        if provider.kind == .openAI { service.credentialProtection = .keychain }
         draft = service; baseline = service
         apiKey = ""; isNew = true
         showKey = false; formError = nil; notice = nil
@@ -499,6 +523,40 @@ struct ServiceSettingsView: View {
             try clean.validate()
             if model.services.contains(where: { $0.id != clean.id && $0.name == clean.name }) {
                 formError = "配置名称已经存在，请使用不同名称。"; return
+            }
+            let hasEnvelope = model.hasProtectedCredential(for: clean.id)
+            let migratingProtection = useSavedKey && clean.kind == .openAI && (
+                (clean.credentialProtection == .keychain && hasEnvelope) ||
+                (clean.credentialProtection == .touchID && !hasEnvelope)
+            )
+            if migratingProtection {
+                let previous = baseline
+                let targetID = clean.id
+                let op = UUID()
+                saveRevision = op
+                saving = true
+                formError = nil
+                Task { @MainActor in
+                    defer { if saveRevision == op { saving = false } }
+                    do {
+                        let existingKey = try await model.key(for: previous)
+                        guard saveRevision == op, draft.id == targetID, baseline == previous else { return }
+                        guard !existingKey.isEmpty else {
+                            formError = "请先填写 API Key 再切换保护方式。"
+                            return
+                        }
+                        try model.saveService(clean, apiKey: existingKey)
+                        draft = clean; baseline = clean
+                        apiKey = ""; showKey = false; isNew = false
+                        notice = clean.credentialProtection == .keychain
+                            ? "已切换为登录钥匙串并保存，后续无需重复验证指纹。"
+                            : "已切换为 Touch ID 保护并保存。"
+                        formError = nil
+                    } catch {
+                        if saveRevision == op { formError = error.localizedDescription }
+                    }
+                }
+                return
             }
             try model.saveService(clean, apiKey: useSavedKey ? nil : apiKey)
             draft = clean; baseline = clean

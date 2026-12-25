@@ -961,6 +961,54 @@ class FormulaPlaceholderTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("translatedText", block)
         self.assertTrue(block["model"])
 
+    async def test_strip_thinking_and_unclosed_think_fail_closed(self):
+        block, _ = await self.translate("Hello world.", "<think>internal reasoning</think>\n你好世界。")
+        self.assertEqual(block["status"], "translated")
+        self.assertEqual(block["translatedText"], "你好世界。")
+        with self.assertRaises(reading.IncompleteTranslation):
+            reading.strip_thinking("<think>unterminated reasoning without closing tag")
+        with self.assertRaises(reading.IncompleteTranslation):
+            reading.strip_thinking("<think>only thoughts</think>   ")
+
+    async def test_model_text_retries_transient_http_and_transport_errors(self):
+        attempts = 0
+        sleeps = []
+
+        def handler(request):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                return httpx.Response(429, request=request, headers={"Retry-After": "1"})
+            if attempts == 2:
+                raise httpx.ConnectError("transient reset", request=request)
+            return httpx.Response(200, request=request, json={
+                "choices": [{"finish_reason": "stop", "message": {"content": "恢复成功。"}}]})
+
+        async def fake_sleep(delay):
+            sleeps.append(delay)
+
+        service = dict(provider="custom", kind="openai", model="test", baseURL="https://example.test/v1",
+                       apiKey="test-only", concurrency=1)
+        with patch.object(reading.asyncio, "sleep", side_effect=fake_sleep):
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+                text = await reading.model_text(client, service, [{"role": "user", "content": "ok"}])
+        self.assertEqual(text, "恢复成功。")
+        self.assertEqual(attempts, 3)
+        self.assertEqual(len(sleeps), 2)
+        self.assertEqual(sleeps[0], 1.0)
+
+    async def test_review_edits_strips_markdown_json_fence(self):
+        def handler(request):
+            fenced = '```json\n{"corrections":[{"id":"b1","text":"修正译文"}]}\n```'
+            return httpx.Response(200, request=request, json={
+                "choices": [{"finish_reason": "stop", "message": {"content": fenced}}]})
+
+        service = dict(provider="custom", kind="openai", model="test", baseURL="https://example.test/v1",
+                       apiKey="test-only", concurrency=1)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            edits = await reading.review_edits(client, service, [{"role": "user", "content": "review"}], ["b1"])
+        self.assertEqual(edits, {"b1": "修正译文"})
+
 
 # Native paths and parser boxes must share the displayed page's local origin.
 class DecorationCoordinatesTests(unittest.TestCase):

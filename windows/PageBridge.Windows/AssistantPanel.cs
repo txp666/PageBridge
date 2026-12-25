@@ -39,6 +39,7 @@ internal sealed class AssistantPanel : Grid, IDisposable
     private readonly Border header, composer;
     private JsonArray messages = [];
     private string documentId = "", serviceId = "";
+    private (int Page, string Text)? customSelection;
     private int generation, messagesLayoutVersion;
     private bool busy, loadingModels, disposed, clearDialogOpen;
     private CancellationTokenSource? pending;
@@ -155,7 +156,7 @@ internal sealed class AssistantPanel : Grid, IDisposable
         {
             Cancel(); generation++; binding.Cancel(); binding.Dispose(); binding = new();
             ResetModelDisplay();
-            documentId = id; question.Text = ""; messages = []; serviceId = ""; busy = false;
+            documentId = id; customSelection = null; question.Text = ""; messages = []; serviceId = ""; busy = false;
             error.Visibility = Visibility.Collapsed; progress.Text = ""; RenderMessages();
         }
         documentName.Text = title; ToolTipService.SetToolTip(documentName, title); RefreshContext();
@@ -197,8 +198,12 @@ internal sealed class AssistantPanel : Grid, IDisposable
         finally { if (!disposed && generation == version) { models.PlaceholderText = models.Items.Count == 0 ? "请先配置模型" : "选择模型"; models.IsEnabled = models.Items.Count > 0; UpdateModelDescription(); UpdateControls(); } }
     }
 
+    private string ActiveSelectionText => customSelection is { Text.Length: > 0 } custom ? custom.Text : selectedText();
+    private int ActiveSelectionPage => customSelection is { Text.Length: > 0 } custom ? custom.Page : selectionPage();
+
     internal void RefreshContext()
     {
+        if (!string.IsNullOrWhiteSpace(selectedText())) customSelection = null;
         string contextHint = Mode switch
         {
             "currentPage" => $"发送当前第 {currentPage() + 1} 页的有界片段（最多 2,400 字符），附带最近对话。",
@@ -207,7 +212,7 @@ internal sealed class AssistantPanel : Grid, IDisposable
             _ => "本机检索最多 500 页、24 万字符，发送最多 6 页原文片段、12,000 字符与最近对话。模型未通读全文。"
         };
         ToolTipService.SetToolTip(scope, "提问范围\n" + contextHint); AutomationProperties.SetHelpText(scope, contextHint);
-        string selection = selectedText(); selectionPreview.Text = $"已选择 {selection.Length:N0} 字";
+        string selection = ActiveSelectionText; selectionPreview.Text = $"已选择 {selection.Length:N0} 字";
         ToolTipService.SetToolTip(selectionPreview, selection.Length > 600 ? selection[..600] + "…" : selection);
         selectionPreview.Visibility = Mode == "selection" && selection.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         UpdateControls();
@@ -216,6 +221,15 @@ internal sealed class AssistantPanel : Grid, IDisposable
     internal void UseSelectionContext()
     {
         if (disposed) return;
+        customSelection = null;
+        scope.SelectedItem = scope.Items.OfType<ComboBoxItem>().First(item => (string)item.Tag == "selection");
+        RefreshContext(); question.Focus(FocusState.Programmatic);
+    }
+
+    internal void UseCustomSelectionContext(int pageIndex, string text)
+    {
+        if (disposed || string.IsNullOrWhiteSpace(text)) return;
+        customSelection = (pageIndex, text.Trim());
         scope.SelectedItem = scope.Items.OfType<ComboBoxItem>().First(item => (string)item.Tag == "selection");
         RefreshContext(); question.Focus(FocusState.Programmatic);
     }
@@ -246,7 +260,7 @@ internal sealed class AssistantPanel : Grid, IDisposable
 
     private void UpdateControls()
     {
-        bool ready = !disposed && documentId.Length > 0 && serviceId.Length > 0 && models.IsEnabled && SelectedProfile is not null && !busy && (Mode != "selection" || !string.IsNullOrWhiteSpace(selectedText()));
+        bool ready = !disposed && documentId.Length > 0 && serviceId.Length > 0 && models.IsEnabled && SelectedProfile is not null && !busy && (Mode != "selection" || !string.IsNullOrWhiteSpace(ActiveSelectionText));
         send.IsEnabled = ready && !string.IsNullOrWhiteSpace(question.Text);
         quickQuestions.IsEnabled = ready;
         foreach (var item in quickItems) item.IsEnabled = ready;
@@ -259,12 +273,12 @@ internal sealed class AssistantPanel : Grid, IDisposable
     {
         text = text.Trim();
         if (disposed || busy || text.Length is < 1 or > 2000 || SelectedProfile is null || !models.IsEnabled || serviceId.Length == 0 || documentId.Length == 0) return;
-        if (Mode == "selection" && string.IsNullOrWhiteSpace(selectedText())) { ShowError("请先在 PDF 中选择文字。"); return; }
+        if (Mode == "selection" && string.IsNullOrWhiteSpace(ActiveSelectionText)) { ShowError("请先在 PDF 中选择文字。"); return; }
         int version = generation; string id = documentId, capturedService = serviceId;
         var tokenSource = new CancellationTokenSource(); pending = tokenSource; busy = true; error.Visibility = Visibility.Collapsed;
-        string selection = selectedText();
+        string selection = ActiveSelectionText;
         var args = new JsonObject { ["document_id"] = id, ["service_id"] = capturedService, ["mode"] = Mode,
-            ["page"] = Mode == "selection" ? selectionPage() : currentPage(), ["selection"] = selection.Length > 6000 ? selection[..6000] : selection,
+            ["page"] = Mode == "selection" ? ActiveSelectionPage : currentPage(), ["selection"] = selection.Length > 6000 ? selection[..6000] : selection,
             ["selection_truncated"] = selection.Length > 6000, ["question"] = text };
         question.Text = ""; progress.Text = "正在选取文档片段并等待模型回答…";
         var pendingMessage = new JsonObject { ["role"] = "user", ["text"] = text };

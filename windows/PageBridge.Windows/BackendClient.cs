@@ -11,8 +11,8 @@ namespace PageBridge.Windows;
 /// <summary>Bounded UTF-8 RPC; local documents reuse a private bridge session.</summary>
 public sealed class BackendClient : IDisposable
 {
-    private const int MaximumRequestBytes = 65_536;
-    private const int MaximumLineBytes = 1_048_576;
+    private const int MaximumRequestBytes = 1_048_576;
+    private const int MaximumLineBytes = 16 * 1024 * 1024;
     private static readonly UTF8Encoding Utf8 = new(false, true);
     // This JSON travels over a private pipe, never an HTML page. Keep Unicode
     // text as UTF-8 so Chinese notes use the actual wire budget.
@@ -23,7 +23,7 @@ public sealed class BackendClient : IDisposable
     private static readonly HashSet<string> LocalActions = new(StringComparer.Ordinal)
     {
         "list", "recover", "import", "rename", "folders", "create_folder", "rename_folder", "delete_folder",
-        "move", "trash", "favorite", "reading", "export", "render", "page_info", "reading_page",
+        "move", "trash", "favorite", "reading", "export", "render", "page_info", "reading_page", "update_reading_block", "preview_term_impact",
         "document_navigation", "page_text", "annotations", "save_annotation", "delete_annotation",
         "export_annotations", "export_notes", "search_document",
         "literature_cleanup", "literature_settings", "literature_save_settings",
@@ -242,7 +242,7 @@ public sealed class BackendClient : IDisposable
         string sourceLang, string targetLang, string? pages, Func<JsonObject, Task> onEvent,
         CancellationToken cancellationToken = default, IReadOnlyList<string>? retryBlockIds = null,
         IReadOnlyList<string>? glossaryIds = null, IReadOnlyList<string>? retryTerms = null, bool append = false,
-        bool translateTables = true, int? parseWorkers = null)
+        bool translateTables = true, int? parseWorkers = null, IReadOnlyList<int>? retryPages = null)
     {
         // Only the profile ID crosses this interface. The bridge resolves
         // its saved credential privately through Windows Credential Manager.
@@ -257,7 +257,8 @@ public sealed class BackendClient : IDisposable
             ["glossary_ids"] = glossaryIds is null ? null : new JsonArray(glossaryIds.Select(id => (JsonNode?)JsonValue.Create(id)).ToArray()),
             ["retry_terms"] = retryTerms is null ? null : new JsonArray(retryTerms.Select(t => (JsonNode?)JsonValue.Create(t)).ToArray()),
             ["append"] = append ? true : null,
-            ["retryBlockIds"] = retryBlockIds is null ? null : new JsonArray(retryBlockIds.Select(id => (JsonNode?)JsonValue.Create(id)).ToArray())
+            ["retryBlockIds"] = retryBlockIds is null ? null : new JsonArray(retryBlockIds.Select(id => (JsonNode?)JsonValue.Create(id)).ToArray()),
+            ["retryPages"] = retryPages is null ? null : new JsonArray(retryPages.Select(p => (JsonNode?)JsonValue.Create(p)).ToArray())
         };
         JsonObject result = await RunJobAsync(request, "翻译", onEvent, cancellationToken).ConfigureAwait(false);
         if (result["document"] is not JsonObject document
@@ -265,6 +266,9 @@ public sealed class BackendClient : IDisposable
             throw new BackendException("翻译结果身份或保存状态无效。");
         var saved = (JsonObject)document.DeepClone();
         if (result["parseSeconds"] is JsonValue time) saved["parseSeconds"] = time.DeepClone();
+        if (result["rateLimitPaused"] is JsonValue paused) saved["rateLimitPaused"] = paused.DeepClone();
+        if (result["retryAfterSeconds"] is JsonValue retryAfter) saved["retryAfterSeconds"] = retryAfter.DeepClone();
+        if (result["batchPartial"] is JsonValue batchPartial) saved["batchPartial"] = batchPartial.DeepClone();
         return saved;
     }
 
@@ -413,7 +417,7 @@ public sealed class BackendClient : IDisposable
     {
         string json = request.ToJsonString(RequestJson);
         if (Utf8.GetByteCount(json) + 1 > MaximumRequestBytes)
-            throw new BackendException("本次输入超过 64 KB，请缩短笔记、问题或选文，分段保存后重试。");
+            throw new BackendException("本次输入超过 1 MB，请缩短笔记、问题或选文，分段保存后重试。");
         return json;
     }
 

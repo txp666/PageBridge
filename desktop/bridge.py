@@ -31,8 +31,8 @@ if __name__ == "__main__":
 
 import pymupdf
 
-from pagebridge.core import AppError, DocumentStore, atomic_file, sha256
-from pagebridge.reading import READING_ACTIONS, _destination, dispatch_reading
+from pagebridge.core import AppError, DocumentStore, atomic_file, sha256, verified_sha256
+from pagebridge.reading import READING_ACTIONS, _destination, dispatch_reading, search_document_for_doc
 from pagebridge import assistant
 from pagebridge import cache_storage
 from pagebridge.glossaries import GlossaryStore
@@ -57,10 +57,12 @@ GLOSSARY_ACTIONS = {
 DOCUMENT_GLOSSARY_ACTIONS = frozenset({"glossary_add_terms", "glossary_link"})
 SERVICE_ACTIONS = frozenset({"profiles", "save_profile", "delete_profile", "set_active", "new_profile"})
 WRITE_LOCK = threading.Lock()
-MAX_RESPONSE_BYTES = 1048576
+MAX_REQUEST_BYTES = 1_048_576
+MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 LOCAL_ACTIONS = (frozenset({"list", "recover", "import", "rename", "folders", "create_folder", "rename_folder",
                             "delete_folder", "move", "trash", "favorite", "reading", "export", "render", "page_info",
-                            "reading_page", "assistant_history", "assistant_clear", "library_search",
+                            "reading_page", "update_reading_block", "preview_term_impact",
+                            "assistant_history", "assistant_clear", "library_search",
                             "cache_usage", "cache_clear"})
                  | SERVICE_ACTIONS | frozenset(GLOSSARY_ACTIONS) | DOCUMENT_GLOSSARY_ACTIONS
                  | READING_ACTIONS | literature.LOCAL_ACTIONS | updates.ACTIONS)
@@ -113,7 +115,39 @@ def make_protocol_reader(descriptor):
     return read
 
 
+class ProtocolBuffer:
+    """Chunk-buffered line reader for stdin pipes; avoids 1-byte Win32 syscalls."""
+
+    def __init__(self, reader):
+        self._reader = reader
+        self._pending = bytearray()
+
+    def read_line(self, limit=MAX_REQUEST_BYTES, require_newline=False):
+        while True:
+            newline = self._pending.find(b"\n")
+            if newline >= 0:
+                if newline > limit:
+                    self._pending.clear()
+                    raise AppError("请求内容过大。")
+                line = bytes(self._pending[:newline])
+                del self._pending[:newline + 1]
+                return line
+            if len(self._pending) > limit:
+                self._pending.clear()
+                raise AppError("请求内容过大。")
+            chunk = self._reader(min(4096, limit + 1 - len(self._pending)))
+            if not chunk:
+                if self._pending and require_newline:
+                    self._pending.clear()
+                    raise AppError("请求消息未完整结束。")
+                line = bytes(self._pending)
+                self._pending.clear()
+                return line
+            self._pending.extend(chunk)
+
+
 READ_PROTOCOL = make_protocol_reader(sys.stdin.fileno()) if __name__ == "__main__" else None
+PROTOCOL_INPUT = ProtocolBuffer(READ_PROTOCOL) if READ_PROTOCOL is not None else None
 
 
 def emit(value):
@@ -129,17 +163,9 @@ def emit(value):
                 data = data[os.write(PROTOCOL_FD, data):]
 
 
-def read_line(limit=65536, require_newline=False):
-    # Do not prefetch: the translation cancellation reader owns later lines.
-    data = bytearray()
-    while len(data) <= limit:
-        char = READ_PROTOCOL(1)
-        if not char and data and require_newline:
-            raise AppError("请求消息未完整结束。")
-        if not char or char == b"\n":
-            return bytes(data)
-        data.extend(char)
-    raise AppError("请求内容过大。")
+def read_line(limit=MAX_REQUEST_BYTES, require_newline=False):
+    reader = PROTOCOL_INPUT if PROTOCOL_INPUT is not None else ProtocolBuffer(READ_PROTOCOL)
+    return reader.read_line(limit=limit, require_newline=require_newline)
 
 
 @contextmanager
@@ -180,16 +206,16 @@ def data_root(request):
     return root
 
 
-def render(store, request):
-    source = store.get(request["document_id"])["input_path"]
+def render_for_source(root, source, request):
     page_number = request.get("page", 0)
     width = request.get("width", 1100)
     if type(page_number) is not int or type(width) is not int or not 140 <= width <= 1800:
         raise AppError("预览页码或尺寸无效。")
-    source_hash = sha256(source)
-    cache = store.root / "preview-cache"
+    source_hash = verified_sha256(source)
+    cache = Path(root) / "preview-cache"
     cache.mkdir(exist_ok=True)
     target = cache / f"{source_hash}-{page_number}-{width}.png"
+    created = False
     with pymupdf.open(source) as pdf:
         if pdf.needs_pass or not 0 <= page_number < pdf.page_count:
             raise AppError("预览页码超出文档范围。")
@@ -199,19 +225,25 @@ def render(store, request):
         scale = min(width / page.rect.width, 2400 / page.rect.height)
         if not target.exists():
             atomic_file(target, page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False).save)
+            created = True
         result = {"path": str(target), "page_count": pdf.page_count, "page": page_number,
                   "width": round(page.rect.width * scale), "height": round(page.rect.height * scale)}
-    # Keep a bounded cache; files in use by a Windows ImageSource may be locked.
-    files = sorted(cache.glob("*.png"), key=lambda p: p.stat().st_mtime, reverse=True)
-    total = 0
-    for file in files:
-        total += file.stat().st_size
-        if total > 128 * 1024 * 1024 and file != target:
-            try:
-                file.unlink()
-            except OSError:
-                pass
+    if created:
+        # Keep a bounded cache; files in use by a Windows ImageSource may be locked.
+        files = sorted(cache.glob("*.png"), key=lambda p: p.stat().st_mtime, reverse=True)
+        total = 0
+        for file in files:
+            total += file.stat().st_size
+            if total > 128 * 1024 * 1024 and file != target:
+                try:
+                    file.unlink()
+                except OSError:
+                    pass
     return result
+
+
+def render(store, request):
+    return render_for_source(store.root, store.get(request["document_id"])["input_path"], request)
 
 
 def network_request(request, root):
@@ -311,6 +343,18 @@ def dispatch(request, root):
         with library_lock(root):
             documents = DocumentStore(root).documents()
         return cache_storage.usage_for(root, documents)
+    if action in {"render", "reading_page", "page_info", "search_document", "preview_term_impact"}:
+        with library_lock(root):
+            doc = DocumentStore(root).get(request.get("document_id"))
+        if action == "render":
+            return render_for_source(root, doc["input_path"], request)
+        if action == "reading_page":
+            return structured.page_result_for_doc(root, doc, request, lock_fn=library_lock)
+        if action == "search_document":
+            return search_document_for_doc(root, doc, request)
+        if action == "preview_term_impact":
+            return _preview_term_impact_for_doc(root, doc, request.get("term") or "")
+        return DocumentStore.page_info_for_path(doc["input_path"])
     # Per-RPC locking protects independent WinUI child processes from clobbering
     # each other's atomic snapshots. Long translation holds no storage lock.
     with library_lock(root):
@@ -343,9 +387,7 @@ def dispatch(request, root):
         elif action == "favorite": result = store.set_favorite(identifier, request.get("value", True))
         elif action == "reading": result = store.update_reading(identifier, request["page"])
         elif action == "export": result = str(store.export_pdf(identifier, request["kind"], request["destination"]))
-        elif action == "reading_page": result = structured.page_result(store, request)
-        elif action == "render": result = render(store, request)
-        elif action == "page_info": result = store.page_info(identifier)
+        elif action == "update_reading_block": result = structured.update_reading_block(store, identifier, request.get("block_id"), request.get("translated_text"))
         elif action in READING_ACTIONS: result = dispatch_reading(store, request)
         elif action == "assistant_history": result = assistant.AssistantStore(store).history(identifier)
         elif action == "assistant_clear": result = assistant.AssistantStore(store).clear(identifier)
@@ -397,6 +439,112 @@ def start_task(envelope, events):
     return task
 
 
+def _trim_glossary(text, limit=100_000):
+    if len(text) <= limit:
+        return text
+    cut = text.rfind("\n", 0, limit + 1)
+    return text[:cut] if cut >= 0 else ""
+
+
+def _extract_glossary_hint_text(doc, artifact, pages_arg, retry_pages, max_chars=240_000):
+    pieces = []
+    remaining = max_chars
+    if artifact is not None:
+        pages_by_num = {p["pageNumber"]: p for p in artifact.get("pages", ())}
+        target_nums = sorted(idx + 1 for idx in retry_pages) if retry_pages else sorted(pages_by_num)
+        for num in target_nums:
+            page = pages_by_num.get(num)
+            if not page or remaining <= 0:
+                continue
+            text = "\n".join(b.get("sourceText", "") for b in page.get("blocks", ()) if b.get("sourceText"))
+            if text:
+                pieces.append(text[:remaining])
+                remaining -= len(pieces[-1])
+    if pieces or not doc.get("input_path"):
+        return "\n".join(pieces)
+    target_indices = []
+    count = int(doc.get("page_count") or 0)
+    if isinstance(pages_arg, str) and pages_arg.strip():
+        seen = set()
+        for part in pages_arg.split(","):
+            bounds = [x.strip() for x in part.strip().split("-")]
+            if len(bounds) in (1, 2) and bounds[0].isdigit() and bounds[-1].isdigit():
+                first, last = int(bounds[0]), int(bounds[-1])
+                if 1 <= first <= last <= count:
+                    for num in range(first, last + 1):
+                        if num - 1 not in seen:
+                            seen.add(num - 1)
+                            target_indices.append(num - 1)
+    else:
+        target_indices = list(range(min(count, 50)))
+    try:
+        with pymupdf.open(doc["input_path"]) as pdf:
+            for idx in target_indices:
+                if remaining <= 0 or not 0 <= idx < pdf.page_count:
+                    break
+                text = pdf[idx].get_text()[:remaining]
+                if text:
+                    pieces.append(text)
+                    remaining -= len(text)
+    except Exception:
+        pass
+    return "\n".join(pieces)
+
+
+def _preview_term_impact_for_doc(root, doc, term: str):
+    needle = str(term or "").strip()
+    if not needle or not doc.get("reading_path"):
+        return {"matched_blocks": 0, "protected_edited_blocks": 0, "matched_pages": 0}
+    try:
+        _, (artifact, _, _, _) = structured._committed_snapshot_for_doc(root, doc)
+    except AppError:
+        return {"matched_blocks": 0, "protected_edited_blocks": 0, "matched_pages": 0}
+    if str(ENGINE_ROOT) not in sys.path:
+        sys.path.insert(0, str(ENGINE_ROOT))
+    import glossary as engine_glossary
+    try:
+        _, _, pattern = engine_glossary.compile_entry(needle, None)
+    except Exception:
+        return {"matched_blocks": 0, "protected_edited_blocks": 0, "matched_pages": 0}
+    matched = 0
+    protected_edited = 0
+    pages_hit = set()
+    for page in artifact.get("pages", ()):
+        for block in page.get("blocks", ()):
+            if block.get("kind") in ("formula", "figure", "code") or block.get("sourceType") in ("page_number", "native_table"):
+                continue
+            if not pattern.search(block.get("sourceText") or ""):
+                continue
+            pages_hit.add(page["pageNumber"])
+            if block.get("editedByUser") is True:
+                protected_edited += 1
+            else:
+                matched += 1
+    return {"matched_blocks": matched, "protected_edited_blocks": protected_edited, "matched_pages": len(pages_hit)}
+
+
+def _normalized_notes_for_export(root, doc):
+    try:
+        ann_path = Path(root) / "annotations" / str(uuid.UUID(doc["id"])) / "original" / f"{doc['input_sha256']}.json"
+        if not ann_path.is_file():
+            return []
+        payload = json.loads(ann_path.read_text(encoding="utf-8"))
+        items = payload.get("annotations") if isinstance(payload, dict) else []
+        notes = []
+        for item in items or []:
+            if not isinstance(item, dict) or type(item.get("page")) is not int:
+                continue
+            notes.append({
+                "page": item["page"] + 1,
+                "kind": str(item.get("kind") or "note"),
+                "selectedText": str(item.get("selected_text") or ""),
+                "note": str(item.get("note") or ""),
+            })
+        return notes
+    except Exception:
+        return []
+
+
 def translate(request, root):
     identifier = request.get("document_id")
     events = JobEvents()
@@ -410,16 +558,27 @@ def translate(request, root):
             profile = services.get(service_id)
             service = worker_service(profile, services.key(service_id))
             retry_ids = request.get("retryBlockIds")
+            retry_pages = request.get("retryPages")
             retry_terms = request.get("retry_terms")
             append = request.get("append") is True
             previous_reading = None
-            if retry_ids is not None:
-                if not isinstance(retry_ids, list) or not retry_ids or any(not isinstance(i, str) for i in retry_ids):
-                    raise AppError("请选择需要重试的阅读块。")
+            if retry_ids is not None or retry_pages is not None:
+                if retry_terms is not None or append:
+                    raise AppError("重试请求不能与追加或术语重译同时提交。")
                 _, artifact = structured.committed_artifact(store, identifier)
-                available = {b["id"] for p in artifact["pages"] for b in p["blocks"]}
-                if len(retry_ids) != len(set(retry_ids)) or not set(retry_ids) <= available:
-                    raise AppError("需要重试的阅读块已变化，请刷新后重试。")
+                if retry_ids is not None:
+                    if not isinstance(retry_ids, list) or not retry_ids or any(not isinstance(i, str) for i in retry_ids):
+                        raise AppError("请选择需要重试的阅读块。")
+                    available = {b["id"] for p in artifact["pages"] for b in p["blocks"]}
+                    if len(retry_ids) != len(set(retry_ids)) or not set(retry_ids) <= available:
+                        raise AppError("需要重试的阅读块已变化，请刷新后重试。")
+                if retry_pages is not None:
+                    if (not isinstance(retry_pages, list) or not 1 <= len(retry_pages) <= 50
+                            or any(type(p) is not int or not 0 <= p < doc["page_count"] for p in retry_pages)
+                            or len(set(retry_pages)) != len(retry_pages)):
+                        raise AppError("请选择需要重解析的有效页码。")
+                    if not {(p + 1) for p in retry_pages} <= set(artifact["selectedPages"]):
+                        raise AppError("待重解析的页面不在当前阅读稿范围内。")
                 previous_reading = doc["reading_path"]
             elif retry_terms is not None or append:
                 if retry_terms is not None and (not isinstance(retry_terms, list) or not retry_terms or any(not isinstance(t, str) or not t.strip() for t in retry_terms)):
@@ -428,14 +587,26 @@ def translate(request, root):
                     raise AppError("追加翻译需要指定页码。")
                 _, artifact = structured.committed_artifact(store, identifier)
                 previous_reading = doc["reading_path"]
-            retrying = retry_ids is not None or retry_terms is not None
-            # Retries reuse the draft's glossaries; deleted ones are simply skipped.
+            retrying = retry_ids is not None or retry_pages is not None or retry_terms is not None
+            # Retries reuse the draft's glossaries; appends merge any glossaries linked mid-run.
             glossaries = GlossaryStore(root, ENGINE_ROOT / "glossaries")
-            glossary_ids = doc.get("glossary_ids") or [] if retrying else [i for i in request.get("glossary_ids") or [] if isinstance(i, str)]
-            terms = glossaries.combined_text(glossary_ids)
+            requested_glossary_ids = [i for i in request.get("glossary_ids") or [] if isinstance(i, str)]
+            if retrying:
+                glossary_ids = doc.get("glossary_ids") or []
+            elif append:
+                glossary_ids = list(dict.fromkeys(requested_glossary_ids + (doc.get("glossary_ids") or [])))
+            else:
+                glossary_ids = requested_glossary_ids
+            doc_hint_text = _extract_glossary_hint_text(doc, artifact if previous_reading else None,
+                                                        request.get("pages"), retry_pages) if glossary_ids else ""
+            terms_info = glossaries.compile_for_text(glossary_ids, document_text=doc_hint_text)
+            terms = terms_info["text"]
+            glossary_warning = terms_info.get("warning")
             events.attempt_id, directory = store.new_attempt(identifier)
             if not retrying:
                 glossaries.set_last_used(glossary_ids)
+        if glossary_warning:
+            events.emit("stage", stage="glossary", message=glossary_warning)
         envelope = dict(protocolVersion=1, jobId=events.job_id, attemptId=events.attempt_id, action="translate", inputPath=doc["input_path"],
                         outputDirectory=str(directory), sourceLanguage=request.get("sourceLanguage", "en"),
                         targetLanguage=request.get("targetLanguage", "zh"), pages=request.get("pages"), service=service)
@@ -443,14 +614,17 @@ def translate(request, root):
             envelope["glossary"] = terms
         if not previous_reading and "translateTables" in request:
             envelope["translateTables"] = request["translateTables"]
-        if not retrying and request.get("parseWorkers") is not None:
+        if (not retrying or retry_pages is not None) and request.get("parseWorkers") is not None:
             envelope["parseWorkers"] = request["parseWorkers"]
         if previous_reading:
             # Retries and appended pages keep the draft's languages.
             envelope.update(readingPath=previous_reading,
                             sourceLanguage=artifact.get("sourceLanguage", "en"), targetLanguage=artifact.get("targetLanguage", "zh"))
-            if retry_ids is not None:
-                envelope["retryBlockIds"] = retry_ids
+            if retry_ids is not None or retry_pages is not None:
+                if retry_ids is not None:
+                    envelope["retryBlockIds"] = retry_ids
+                if retry_pages is not None:
+                    envelope["retryPages"] = sorted(retry_pages)
             elif retry_terms is not None:
                 envelope.update(retryTerms=retry_terms, pages=None)
             else:
@@ -460,18 +634,33 @@ def translate(request, root):
         with library_lock(root):
             store = DocumentStore(root)
             if task.error or task.cancelled or not task.result:
-                document = store.finish_failure(identifier, task.error, task.cancelled)
-                events.finish("error", stage="cancelled" if task.cancelled else "failed", message=document["last_error"], document=document)
+                current_doc = store.get(identifier)
+                if current_doc.get("attempt_id") == events.attempt_id:
+                    document = store.finish_failure(identifier, task.error, task.cancelled)
+                else:
+                    document = current_doc
+                events.finish("error", stage="cancelled" if task.cancelled else "failed", message=document.get("last_error") or task.error or "翻译失败。", document=document)
             else:
+                live_glossaries = list(store.get(identifier).get("glossary_ids") or [])
                 document = store.commit_result(identifier, events.attempt_id, task.result)
                 if not retrying:
-                    # The glossaries belong to the new draft; a failed run keeps the old pairing.
-                    document = store.set_glossaries(identifier, glossary_ids)
+                    # Merge any glossaries linked while this batch was in flight.
+                    merged_glossaries = list(dict.fromkeys(glossary_ids + live_glossaries))
+                    document = store.set_glossaries(identifier, merged_glossaries)
                 shutil.rmtree(directory, ignore_errors=True)
-                message = (task.result.get("message") or "已按术语重译。") if retry_terms is not None else "部分内容未翻译，可在阅读稿中重试。" if document["status"] == "partial" else "翻译完成，结果已保存。"
+                rate_limited = bool(task.result.get("rateLimitPaused"))
+                message = (task.result.get("message") or "已按术语重译。") if (retry_terms is not None or rate_limited) else "部分内容未翻译，可在阅读稿中重试。" if document["status"] == "partial" else "翻译完成，结果已保存。"
+                if glossary_warning and terms_info.get("dropped_user_entries", 0) > 0:
+                    message = message + " " + glossary_warning
+                extra_result = {}
+                if rate_limited:
+                    extra_result["rateLimitPaused"] = True
+                if task.result.get("retryAfterSeconds") is not None:
+                    extra_result["retryAfterSeconds"] = task.result["retryAfterSeconds"]
                 events.finish("result", progress=1.0, message=message, document=document,
                               artifactType=task.result.get("artifactType"), readingPath=document.get("reading_path"),
-                              batchPartial=task.result.get("batchPartial"), parseSeconds=task.result.get("parseSeconds"))
+                              batchPartial=task.result.get("batchPartial"), parseSeconds=task.result.get("parseSeconds"),
+                              glossaryWarning=glossary_warning, **extra_result)
     except BaseException as error:
         if task and task.running:
             task.cancel()
@@ -490,23 +679,29 @@ def translate(request, root):
 
 
 def export_reading(request, root):
-    """Write the current reading draft as a translated or bilingual PDF to a path chosen outside the library."""
+    """Write the current reading draft as a translated/bilingual PDF or structured Markdown."""
     identifier = request.get("document_id")
     events = JobEvents()
     task = None
     try:
         kind = request.get("kind")
-        if kind not in {"translated", "bilingual"}:
+        if kind not in {"translated", "bilingual", "bilingual_side_by_side", "markdown_translated", "markdown_bilingual"}:
             raise AppError("不支持的导出类型。")
+        is_markdown = kind in {"markdown_translated", "markdown_bilingual"}
         with library_lock(root):
             store = DocumentStore(root)
             doc = store.get(identifier)
             if doc["status"] in ("running", "cancelling"):
                 raise AppError("请等待翻译完成或先取消翻译。")
-            target = _destination(store, Path(doc["input_path"]).resolve(), request.get("destination"), ".pdf")
+            target = _destination(store, Path(doc["input_path"]).resolve(), request.get("destination"), ".md" if is_markdown else ".pdf")
             structured.committed_artifact(store, identifier)
+            notes = _normalized_notes_for_export(root, doc) if is_markdown else None
         envelope = dict(protocolVersion=1, jobId=events.job_id, attemptId=events.attempt_id, action="export_reading",
                         inputPath=doc["input_path"], readingPath=doc["reading_path"], outputPath=str(target), kind=kind)
+        if is_markdown:
+            envelope["documentTitle"] = doc.get("name") or Path(doc["input_path"]).stem
+            if notes:
+                envelope["notes"] = notes
         task = start_task(envelope, events)
         task.join()
         result = task.result or {}
@@ -518,13 +713,13 @@ def export_reading(request, root):
             events.finish("error", stage="failed", message="导出结果与保存位置不一致，请重新导出。")
         else:
             events.finish("result", progress=1.0, artifactType=result.get("artifactType"), kind=kind, outputPath=str(target),
-                          pageCount=result["pageCount"], message=result.get("message") or "PDF 已导出。",
+                          pageCount=result["pageCount"], message=result.get("message") or ("Markdown 已导出。" if is_markdown else "PDF 已导出。"),
                           **({"coverage": result["coverage"]} if "coverage" in result else {}))
     except BaseException as error:
         if task and task.running:
             task.cancel()
             task.join(12)
-        events.finish("error", message=str(error) if isinstance(error, AppError) else "无法导出 PDF，请重试。")
+        events.finish("error", message=str(error) if isinstance(error, AppError) else "无法导出文件，请重试。")
 
 
 def document_glossary(store, glossaries, request):
@@ -570,8 +765,8 @@ def suggest_terms(request, root):
                         targetLanguage=doc.get("reading_target_language") or doc.get("target_language") or "zh", service=service)
         if doc.get("reading_path"):
             envelope["readingPath"] = doc["reading_path"]
-        if existing.strip():
-            envelope["glossary"] = existing[:100_000]
+        if trimmed := _trim_glossary(existing).strip():
+            envelope["glossary"] = trimmed
         task = start_task(envelope, events)
         task.join()
         if task.cancelled:
@@ -615,7 +810,7 @@ def serve(handshake, root):
         identifier = None
         try:
             # A saved glossary may be up to 100,000 escaped characters.
-            raw = read_line(limit=MAX_RESPONSE_BYTES, require_newline=True)
+            raw = read_line(limit=MAX_REQUEST_BYTES, require_newline=True)
             if not raw:
                 return 0
             request = checked_request(raw)

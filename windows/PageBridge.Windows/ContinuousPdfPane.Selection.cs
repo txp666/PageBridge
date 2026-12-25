@@ -67,14 +67,18 @@ internal sealed partial class ContinuousPdfPane
         };
         view.Paper.PointerPressed += async (_, e) =>
         {
-            var point = e.GetCurrentPoint(view.Paper);
-            SelectionTrace("pressed", index, point.Properties.IsLeftButtonPressed ? 1 : 0);
-            if (!point.Properties.IsLeftButtonPressed || e.Pointer.PointerDeviceType == global::Microsoft.UI.Input.PointerDeviceType.Touch) return;
-            Activated?.Invoke(this); Scroll.Focus(FocusState.Pointer); ClearSelection();
-            selectingPage = index; selectionStart = selectionEnd = point.Position; selectionDragged = false;
-            int epoch = selectionEpoch; SelectionTrace("capture", index, view.Paper.CapturePointer(e.Pointer) ? 1 : 0); e.Handled = true;
-            await LoadTextAsync(index, view, generation);
-            if (epoch == selectionEpoch && selectionDragged) SelectRange(index, view);
+            try
+            {
+                var point = e.GetCurrentPoint(view.Paper);
+                SelectionTrace("pressed", index, point.Properties.IsLeftButtonPressed ? 1 : 0);
+                if (!point.Properties.IsLeftButtonPressed || e.Pointer.PointerDeviceType == global::Microsoft.UI.Input.PointerDeviceType.Touch) return;
+                Activated?.Invoke(this); Scroll.Focus(FocusState.Pointer); ClearSelection();
+                selectingPage = index; selectionStart = selectionEnd = point.Position; selectionDragged = false;
+                int epoch = selectionEpoch; SelectionTrace("capture", index, view.Paper.CapturePointer(e.Pointer) ? 1 : 0); e.Handled = true;
+                await LoadTextAsync(index, view, generation);
+                if (epoch == selectionEpoch && selectionDragged) SelectRange(index, view);
+            }
+            catch { selectingPage = -1; }
         };
         view.Paper.PointerMoved += (_, e) =>
         {

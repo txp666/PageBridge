@@ -361,8 +361,36 @@ def glyphs_cleared(before, after, glyphs, scale, background_color):
     return removed_ink
 
 
+def _region_matches_paper(pixmap, rect, paper, *, tolerance=12, min_ratio=1.0):
+    clip = rect & pixmap.irect
+    if clip.is_empty:
+        return False
+    coverage, top = pixmap.color_topusage(clip=clip)
+    if coverage >= min_ratio and all(abs(a - b) <= tolerance for a, b in zip(top, paper)):
+        return True
+    samples, stride, channels = pixmap.samples_mv, pixmap.stride, pixmap.n
+    width, height = clip.x1 - clip.x0, clip.y1 - clip.y0
+    total = width * height
+    if total <= 0 or channels < 3:
+        return False
+    max_miss = int(total * (1.0 - min_ratio))
+    misses = 0
+    p0, p1, p2 = paper[0], paper[1], paper[2]
+    for y in range(clip.y0, clip.y1):
+        row_start = y * stride + clip.x0 * channels
+        row = samples[row_start:row_start + width * channels]
+        for offset in range(0, len(row), channels):
+            if (abs(row[offset] - p0) > tolerance
+                    or abs(row[offset + 1] - p1) > tolerance
+                    or abs(row[offset + 2] - p2) > tolerance):
+                misses += 1
+                if misses > max_miss:
+                    return False
+    return True
+
+
 def _place_on_flat_paper(pixmap, matrix, page_result, translated):
-    """Keep the OCR overlay for detected text on a solid scanned background."""
+    """Keep the OCR overlay for detected text on a solid or lightly noisy scanned background."""
     placed, filled = [], []
     for block in translated:
         box = pymupdf.Rect(block["bbox"])
@@ -370,7 +398,7 @@ def _place_on_flat_paper(pixmap, matrix, page_result, translated):
         if pixels.is_empty:
             continue
         coverage, paper = pixmap.color_topusage(clip=pixels)
-        if coverage < .8:
+        if coverage < .8 and not _region_matches_paper(pixmap, pixels, paper, tolerance=12, min_ratio=0.8):
             continue
         if coverage < 1:
             if any(other is not block and (area := _rect(other.get("bbox"))) is not None and box.intersects(area)
@@ -381,7 +409,7 @@ def _place_on_flat_paper(pixmap, matrix, page_result, translated):
                      pymupdf.IRect(border.x0, border.y1 - 1, border.x1, border.y1),
                      pymupdf.IRect(border.x0, border.y0, border.x0 + 1, border.y1),
                      pymupdf.IRect(border.x1 - 1, border.y0, border.x1, border.y1))
-            if any(pixmap.color_topusage(clip=side) != (1, paper) for side in sides):
+            if any(not _region_matches_paper(pixmap, side, paper, tolerance=12, min_ratio=0.98) for side in sides):
                 continue
             pixmap.set_rect(pixels, paper)
             filled.append(block["id"])

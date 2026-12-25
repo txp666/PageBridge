@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import Darwin
 import PDFKit
 
 extension PDFDocument {
@@ -69,6 +70,53 @@ public final class DocumentRepository {
         var hash = SHA256()
         while let chunk = try handle.read(upToCount: 1024 * 1024), !chunk.isEmpty { hash.update(data: chunk) }
         return hash.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    private struct VerifiedDigestEntry: Equatable {
+        let size: Int64
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let inode: UInt64
+        let digest: String
+    }
+    private static let digestCacheLock = NSLock()
+    private static var digestCache: [String: VerifiedDigestEntry] = [:]
+    private static var digestCacheOrder: [String] = []
+
+    /// Stat-keyed bounded SHA-256 cache for read-only open/render hot paths.
+    public static func verifiedSHA256(_ url: URL) throws -> String {
+        let rawPath = url.standardizedFileURL.path
+        var lst = stat()
+        guard lstat(rawPath, &lst) == 0, (lst.st_mode & S_IFMT) == S_IFREG else {
+            return try sha256(url)
+        }
+        let key = url.resolvingSymlinksInPath().standardizedFileURL.path
+        var st = stat()
+        guard stat(key, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            return try sha256(url)
+        }
+        let size = Int64(st.st_size)
+        let mtimeSec = st.st_mtimespec.tv_sec
+        let mtimeNsec = st.st_mtimespec.tv_nsec
+        let inode = UInt64(st.st_ino)
+        digestCacheLock.lock()
+        if let entry = digestCache[key], entry.size == size,
+           entry.mtimeSec == mtimeSec, entry.mtimeNsec == mtimeNsec, entry.inode == inode {
+            digestCacheLock.unlock()
+            return entry.digest
+        }
+        digestCacheLock.unlock()
+        let digest = try sha256(url)
+        digestCacheLock.lock()
+        digestCache[key] = VerifiedDigestEntry(size: size, mtimeSec: mtimeSec, mtimeNsec: mtimeNsec, inode: inode, digest: digest)
+        digestCacheOrder.removeAll { $0 == key }
+        digestCacheOrder.append(key)
+        while digestCacheOrder.count > 256 {
+            let evicted = digestCacheOrder.removeFirst()
+            digestCache.removeValue(forKey: evicted)
+        }
+        digestCacheLock.unlock()
+        return digest
     }
     /// Every export, including the worker's reading exports, stays outside managed files.
     public static func validateExportDestination(_ destination: URL, protectedInput: URL, managedRoot: URL) throws {

@@ -27,13 +27,27 @@ def estimated_font_size(block):
     return min(height / 1.2, math.sqrt(width * height / (len(text) * 0.6)))
 
 
-def _uniform(pixmap, left, top, right, bottom):
+def _uniform(pixmap, left, top, right, bottom, *, tolerance=10):
     if left >= right or top >= bottom:
         return False
     samples, stride, channels = pixmap.samples_mv, pixmap.stride, pixmap.n
     start = top * stride + left * channels
-    row = bytes(samples[start:start + channels]) * (right - left)
-    return all(samples[i:i + len(row)] == row for i in range(start, start + (bottom - top) * stride, stride))
+    width = right - left
+    row_len = width * channels
+    row = bytes(samples[start:start + channels]) * width
+    if all(samples[i:i + row_len] == row for i in range(start, start + (bottom - top) * stride, stride)):
+        return True
+    if channels < 3 or tolerance <= 0:
+        return False
+    r0, g0, b0 = samples[start], samples[start + 1], samples[start + 2]
+    for i in range(start, start + (bottom - top) * stride, stride):
+        strip = samples[i:i + row_len]
+        for offset in range(0, row_len, channels):
+            if (abs(strip[offset] - r0) > tolerance
+                    or abs(strip[offset + 1] - g0) > tolerance
+                    or abs(strip[offset + 2] - b0) > tolerance):
+                return False
+    return True
 
 
 def cell_layouts(page, background, cells):

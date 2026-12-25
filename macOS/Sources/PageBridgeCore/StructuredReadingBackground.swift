@@ -1,5 +1,6 @@
 import AppKit
 import CryptoKit
+import Darwin
 import ImageIO
 
 public enum StructuredReadingBackground {
@@ -15,15 +16,44 @@ public enum StructuredReadingBackground {
         readingURL.deletingLastPathComponent().appendingPathComponent("background-\(pageNumber).png")
     }
 
+    private struct VerifiedBackgroundStamp: Equatable {
+        let size: Int64
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let inode: UInt64
+        let digest: String
+    }
+    private static let verifiedLock = NSLock()
+    private static var verifiedStamps: [String: VerifiedBackgroundStamp] = [:]
+    private static var verifiedOrder: [String] = []
+
     static func fileData(for pageNumber: Int, nextTo readingURL: URL, digest: String) throws -> Data {
         let file = fileURL(for: pageNumber, nextTo: readingURL)
-        let info = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
-        guard info?.isRegularFile == true, info?.isSymbolicLink != true,
-              let size = info?.fileSize, size > 0, size <= maxPNGBytes,
-              let data = try? Data(contentsOf: file), isValidPNG(data),
-              SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == digest else {
+        var lst = stat()
+        guard lstat(file.path, &lst) == 0, (lst.st_mode & S_IFMT) == S_IFREG,
+              lst.st_size > 0, lst.st_size <= maxPNGBytes,
+              let data = try? Data(contentsOf: file), isValidPNG(data) else {
             throw BridgeError.message("阅读稿第 \(pageNumber) 页背景文件不可用或校验失败。")
         }
+        let pathKey = file.resolvingSymlinksInPath().standardizedFileURL.path
+        let stamp = VerifiedBackgroundStamp(size: Int64(lst.st_size), mtimeSec: lst.st_mtimespec.tv_sec,
+                                            mtimeNsec: lst.st_mtimespec.tv_nsec, inode: UInt64(lst.st_ino), digest: digest)
+        verifiedLock.lock()
+        let hit = verifiedStamps[pathKey] == stamp
+        verifiedLock.unlock()
+        if hit { return data }
+        guard SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == digest else {
+            throw BridgeError.message("阅读稿第 \(pageNumber) 页背景文件不可用或校验失败。")
+        }
+        verifiedLock.lock()
+        verifiedStamps[pathKey] = stamp
+        verifiedOrder.removeAll { $0 == pathKey }
+        verifiedOrder.append(pathKey)
+        while verifiedOrder.count > 256 {
+            let evicted = verifiedOrder.removeFirst()
+            verifiedStamps.removeValue(forKey: evicted)
+        }
+        verifiedLock.unlock()
         return data
     }
 

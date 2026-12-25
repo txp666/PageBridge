@@ -199,6 +199,35 @@ class NativeBackgroundTests(unittest.TestCase):
         add_page_background(path, merged)
         self.assertEqual(merged, individual)
 
+    def test_noisy_scanned_paper_places_translation_and_uniform_tolerates_jpeg_noise(self):
+        from reading_layout import _uniform
+
+        width, height = 200, 140
+        samples = bytearray()
+        for y in range(height):
+            for x in range(width):
+                delta = ((x * 7 + y * 13) % 9) - 4  # +-4 RGB scanner/JPEG paper noise
+                samples.extend((248 + delta, 246 + delta, 242 + delta))
+        scan = pymupdf.Pixmap(pymupdf.csRGB, width, height, samples, False)
+        self.assertTrue(_uniform(scan, 10, 10, 120, 40))
+        scan.set_rect(pymupdf.IRect(60, 15, 62, 35), (80, 20, 10))
+        self.assertFalse(_uniform(scan, 10, 10, 120, 40))
+
+        # Build a scanned PDF page with noisy flat paper and dark text inside a block.
+        clean = pymupdf.Pixmap(pymupdf.csRGB, width, height, samples, False)
+        clean.set_rect(pymupdf.IRect(32, 36, 48, 40), (20, 20, 20))
+        path = self.root / 'noisy-scan.pdf'
+        with pymupdf.open() as pdf:
+            page = pdf.new_page(width=width, height=height)
+            page.insert_image(page.rect, stream=clean.tobytes('png'))
+            pdf.save(path)
+        meta = dict(pageNumber=1, width=width, height=height, blocks=[dict(
+            id='p00001-b00001', kind='text', sourceText='Scanned line', translatedText='扫描行译文',
+            status='translated', bbox=[24, 28, 120, 48], backgroundColor=[248, 246, 242])])
+        add_page_background(path, meta)
+        self.assertEqual(meta['backgroundBlocks'], ['p00001-b00001'])
+        self.assertEqual(meta['backgroundFillBlocks'], ['p00001-b00001'])
+
     def test_mixed_color_heading_retains_readable_source_runs(self):
         path = self.root / 'mixed-heading.pdf'
         with pymupdf.open() as pdf:

@@ -10,7 +10,8 @@ import uuid
 sys.path[:0] = [str(Path(__file__).resolve().parents[1]), str(Path(__file__).resolve().parents[2] / "engine")]
 import pymupdf
 from structured_reading import installation_lock
-from pagebridge.core import AppError, DocumentStore, _result_staging_directory, sha256
+from pagebridge import core
+from pagebridge.core import AppError, DocumentStore, _result_staging_directory, sha256, verified_sha256
 from pagebridge import cache_storage
 
 
@@ -272,6 +273,44 @@ class CoreTests(unittest.TestCase):
         with self.assertRaises(AppError):
             DocumentStore(self.store.root)
         self.assertEqual(self.store.path.read_bytes(), before)
+
+    def test_owner_password_edit_restricted_pdf_imports_while_user_password_rejected(self):
+        restricted = self.root / "edit-restricted.pdf"
+        locked = self.root / "user-locked.pdf"
+        with pymupdf.open() as pdf:
+            pdf.new_page().insert_text((30, 40), "Owner restricted PDF")
+            pdf.save(restricted, encryption=pymupdf.PDF_ENCRYPT_AES_256, owner_pw="owner-only", user_pw="",
+                     permissions=pymupdf.PDF_PERM_PRINT)
+            pdf.save(locked, encryption=pymupdf.PDF_ENCRYPT_AES_256, owner_pw="owner", user_pw="secret",
+                     permissions=pymupdf.PDF_PERM_PRINT)
+        imported = self.store.import_pdf(restricted)
+        self.assertEqual(imported["page_count"], 1)
+        self.assertEqual(self.store.page_info(imported["id"])["page_count"], 1)
+        with self.assertRaisesRegex(AppError, "加密"):
+            self.store.import_pdf(locked)
+
+    def test_verified_sha256_caches_unchanged_file_and_invalidates_on_change(self):
+        core._SHA256_CACHE.clear()
+        self.addCleanup(core._SHA256_CACHE.clear)
+        sample = self.root / "cached.bin"
+        sample.write_bytes(b"first-version")
+        real_sha256 = core.sha256
+        calls = 0
+
+        def counting_sha256(path):
+            nonlocal calls
+            calls += 1
+            return real_sha256(path)
+
+        with patch.object(core, "sha256", side_effect=counting_sha256):
+            first = verified_sha256(sample)
+            second = verified_sha256(sample)
+            self.assertEqual(first, second)
+            self.assertEqual(calls, 1)
+            sample.write_bytes(b"second-version-longer")
+            third = verified_sha256(sample)
+            self.assertNotEqual(third, first)
+            self.assertEqual(calls, 2)
 
     def test_redirected_attempt_directory_rejected(self):
         doc = self.imported()

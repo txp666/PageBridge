@@ -99,9 +99,16 @@ internal sealed partial class ContinuousPdfPane
     internal void Clear()
     {
         generation++; identity = documentId = ""; pending = null;
-        ClearSelection(); annotationItems = []; searchHits = []; selectingPage = -1;
+        ClearSelection(); annotationItems = []; searchRectsByPage.Clear(); renderedSearchPages.Clear(); selectingPage = -1;
         foreach (var view in views) { view.Image.Source = null; view.Overlay.Child = null; }
         sizes.Clear(); views.Clear(); stack.Children.Clear(); offsets = []; pageHeights = []; cache.Clear(); failed.Clear();
+    }
+    internal bool HasPages => views.Count > 0;
+    internal void InvalidateOverlays()
+    {
+        failed.Clear();
+        foreach (var view in views) view.RenderWidth = 0;
+        RefreshVisible();
     }
     internal void SetActive(bool value) { active = value; if (active) { failed.Clear(); ArrangePages(); RefreshVisible(); } }
     internal void SetZoom(double value) { if (Math.Abs(zoom - value) < .001) return; zoom = value; ArrangePages(); }
@@ -132,8 +139,18 @@ internal sealed partial class ContinuousPdfPane
             }
             pageHeights = views.Select(view => view.Paper.Height).ToArray();
             offsets = PageScrollGeometry.Offsets(pageHeights, stack.Spacing, Scroll.Padding.Top);
-            Scroll.UpdateLayout(); pending = null;
-            Scroll.ChangeView(null, PageScrollGeometry.Offset(anchor.Page, anchor.Fraction, offsets, pageHeights), null, true);
+            double target = PageScrollGeometry.Offset(anchor.Page, anchor.Fraction, offsets, pageHeights);
+            pending = null;
+            Scroll.ChangeView(null, target, null, true);
+            if (target > Scroll.ScrollableHeight + 1)
+            {
+                int current = generation;
+                Scroll.DispatcherQueue?.TryEnqueue(() =>
+                {
+                    if (current == generation && views.Count > 0 && pending is null)
+                        Scroll.ChangeView(null, target, null, true);
+                });
+            }
         }
         finally { arranging = false; }
         RefreshVisible();
@@ -153,6 +170,11 @@ internal sealed partial class ContinuousPdfPane
         for (int i = 0; i < views.Count; i++) if ((i < range.First || i > range.Last) && (views[i].Image.Source is not null || views[i].RenderWidth != 0))
         {
             views[i].Image.Source = null; views[i].Overlay.Child = null; views[i].RenderWidth = 0; views[i].Placeholder.Visibility = Visibility.Visible;
+        }
+        if (searchRectsByPage.Count > 0 && range.Last >= range.First)
+        {
+            for (int i = range.First; i <= range.Last; i++)
+                if (searchRectsByPage.ContainsKey(i) && !renderedSearchPages.Contains(i)) DrawSearch(i);
         }
         if (active && !pumping && range.Last >= range.First && Scroll.Visibility == Visibility.Visible) _ = PumpAsync();
     }

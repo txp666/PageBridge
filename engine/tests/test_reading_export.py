@@ -368,6 +368,38 @@ class ReadingExportTests(unittest.TestCase):
             self.assertNotIn("Scanned paragraph", result[0].get_text())
             self.assertEqual(result[0].get_pixmap().color_count(clip=pymupdf.IRect(125, 30, 170, 56)), 1)
 
+    def test_multipage_export_subsets_fonts_once_globally(self):
+        from unittest.mock import patch
+
+        source = self.root / "multipage.pdf"
+        with pymupdf.open() as pdf:
+            for idx in range(3):
+                pdf.new_page(width=300, height=200).insert_text((30, 50), f"Page {idx + 1} text", fontsize=14)
+            pdf.save(source)
+        pages = {}
+        for idx in range(1, 4):
+            boxes = native_blocks(source, idx)
+            src = next(iter(boxes))
+            pages[idx] = [dict(kind="text", bbox=boxes[src], sourceText=src,
+                               translatedText=f"第 {idx} 页中文译文", status="translated")]
+        reading = draft(source, pages, self.root)
+        output = self.root / "multipage-out.pdf"
+        real_subset = pymupdf.Document.subset_fonts
+        calls = 0
+
+        def counting_subset(doc, *args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return real_subset(doc, *args, **kwargs)
+
+        with patch.object(pymupdf.Document, "subset_fonts", counting_subset):
+            export(source, reading, output, "translated")
+        self.assertEqual(calls, 1)
+        with pymupdf.open(output) as result:
+            self.assertEqual(result.page_count, 3)
+            for idx in range(3):
+                self.assertIn(f"第 {idx + 1} 页中文译文", result[idx].get_text().replace("\n", ""))
+
     def test_draft_of_another_source_is_rejected(self):
         blocks = native_blocks(DEMO, 2)
         text = next(iter(blocks))

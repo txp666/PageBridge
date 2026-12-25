@@ -5,21 +5,29 @@ The original PDF supplies table/formula pictures; model text is never HTML.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import copy
 import base64
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
+import re
+import tempfile
+import uuid
+from datetime import datetime, timezone
 
 import pymupdf
 from reading_assets import background_path, read_background, read_background_file, valid_background_digest, valid_png_header
 from reading_layout import estimated_font_size, saved_layouts
 
-from .core import AppError, _inside, _unredirected, atomic_file, sha256
+from .core import AppError, _SHA256_CACHE, _inside, _unredirected, atomic_file, atomic_json, sha256, verified_sha256
 
 ARTIFACT_TYPE = "structured-reading"
 MAX_READING_BYTES = 64 * 1024 * 1024
+_ARTIFACT_CACHE: OrderedDict[Path, tuple[tuple, dict]] = OrderedDict()
+_VERIFIED_BACKGROUNDS: OrderedDict[Path, tuple[int, int, str]] = OrderedDict()
 
 
 def read_artifact(path, document):
@@ -43,6 +51,8 @@ def read_artifact(path, document):
                 raise ValueError()
             numbers.add(number)
             if page.get("decorationsCoordinateSpace") not in (None, "page"):
+                raise ValueError()
+            if "parseFailed" in page and not isinstance(page["parseFailed"], bool):
                 raise ValueError()
             for dimension in ("width", "height"):
                 value = page.get(dimension)
@@ -122,20 +132,109 @@ def read_artifact(path, document):
         raise AppError("对照阅读文件无效或与原文不匹配。") from None
 
 
-def committed_artifact(store, document_id):
-    doc = store.get(document_id)
+def _is_parse_failed_page(page):
+    if "parseFailed" in page:
+        return page["parseFailed"] is True
+    error = page.get("error") or ""
+    return page.get("status") == "source_fallback" and ("解析未完成" in error or "解析失败" in error)
+
+
+def _retryable_pages(artifact):
+    return [p["pageNumber"] - 1 for p in artifact.get("pages", ()) if _is_parse_failed_page(p)][:50]
+
+
+def _build_snapshot(artifact):
+    pages_by_number = {p["pageNumber"]: p for p in artifact.get("pages", ())}
+    return (artifact, pages_by_number, _retryable_block_ids(artifact), _retryable_pages(artifact))
+
+
+def _apply_layout_sidecar(reading_file: Path, artifact: dict, expected_sha: str | None) -> dict:
+    """Hydrate legacy pages from immutable layout-cache.json sidecar when present."""
+    if not expected_sha or not any(_needs_legacy_layout(p) for p in artifact.get("pages", ())):
+        return artifact
+    sidecar = reading_file.with_name("layout-cache.json")
+    if not sidecar.is_file() or not _unredirected(sidecar):
+        return artifact
+    try:
+        if sidecar.stat().st_size > 16 * 1024 * 1024:
+            return artifact
+        payload = json.loads(sidecar.read_text(encoding="utf-8"))
+        if payload.get("schemaVersion") != 1 or payload.get("readingSHA256") != expected_sha:
+            return artifact
+        edges_by_page = payload.get("layoutRightEdges") or {}
+        cells_by_page = payload.get("cellLayouts") or {}
+        if not isinstance(edges_by_page, dict):
+            return artifact
+        for page in artifact.get("pages", ()):
+            key = str(page.get("pageNumber"))
+            if key not in edges_by_page or not isinstance(edges_by_page[key], dict):
+                continue
+            allowed = set(page.get("backgroundBlocks") or ())
+            width = page.get("width", 0)
+            page["layoutRightEdges"] = {
+                k: v for k, v in edges_by_page[key].items()
+                if k in allowed and type(v) in (int, float) and math.isfinite(v) and 0 < v <= width
+            }
+            raw_cells = cells_by_page.get(key) if isinstance(cells_by_page, dict) else None
+            if isinstance(raw_cells, dict):
+                cell_ids = {b["id"] for b in page.get("blocks", ()) if b.get("sourceType") == "table_cell"} & allowed
+                page["cellLayouts"] = {
+                    k: v for k, v in raw_cells.items()
+                    if k in cell_ids and isinstance(v, dict)
+                    and v.get("alignment") in ("left", "center", "right")
+                    and type(v.get("left")) in (int, float) and type(v.get("right")) in (int, float)
+                    and 0 <= v["left"] < v["right"] <= width
+                }
+            else:
+                page.setdefault("cellLayouts", {})
+    except (OSError, ValueError, TypeError, KeyError):
+        return artifact
+    return artifact
+
+
+def _committed_snapshot_for_doc(root, doc):
     path = doc.get("reading_path")
-    expected = store.root / "documents" / document_id / "results"
+    expected = Path(root) / "documents" / doc["id"] / "results"
     if not path or not _inside(path, expected):
         raise AppError("尚未生成对照阅读稿。")
     try:
-        if sha256(doc["input_path"]) != doc["input_sha256"]:
+        if verified_sha256(doc["input_path"]) != doc["input_sha256"]:
             raise AppError("原文发生变化，无法对应阅读稿。")
-        if doc.get("reading_sha256") and sha256(path) != doc["reading_sha256"]:
+        actual_reading_sha = verified_sha256(path)
+        if doc.get("reading_sha256") and actual_reading_sha != doc["reading_sha256"]:
             raise AppError("对照阅读文件发生变化，请重新生成。")
     except OSError:
         raise AppError("原文或阅读稿文件不可用，请重新打开文档。") from None
-    return doc, read_artifact(path, doc)
+    reading_file = Path(path).absolute()
+    if _unredirected(reading_file):
+        try:
+            stat = reading_file.stat()
+            sidecar = reading_file.with_name("layout-cache.json")
+            sidecar_stamp = (sidecar.stat().st_mtime_ns, sidecar.stat().st_size) if sidecar.is_file() else None
+            stamp = (stat.st_mtime_ns, stat.st_size, doc["input_sha256"], doc["page_count"], sidecar_stamp)
+            cached = _ARTIFACT_CACHE.get(reading_file)
+            if cached is not None and cached[0] == stamp:
+                _ARTIFACT_CACHE.move_to_end(reading_file)
+                return doc, cached[1]
+            artifact = _apply_layout_sidecar(reading_file, read_artifact(reading_file, doc), actual_reading_sha)
+            snapshot = _build_snapshot(artifact)
+            _ARTIFACT_CACHE[reading_file] = (stamp, snapshot)
+            while len(_ARTIFACT_CACHE) > 8:
+                _ARTIFACT_CACHE.popitem(last=False)
+            return doc, snapshot
+        except OSError:
+            pass
+    artifact = _apply_layout_sidecar(reading_file, read_artifact(path, doc), actual_reading_sha)
+    return doc, _build_snapshot(artifact)
+
+
+def committed_artifact_for_doc(root, doc):
+    doc, snapshot = _committed_snapshot_for_doc(root, doc)
+    return doc, snapshot[0]
+
+
+def committed_artifact(store, document_id):
+    return committed_artifact_for_doc(store.root, store.get(document_id))
 
 
 def commit_reading(store, document_id, attempt_id, event):
@@ -186,36 +285,229 @@ def commit_reading(store, document_id, attempt_id, event):
                                                          source_language=source_language, target_language=target_language))
 
 
-def page_result(store, request):
-    doc, artifact = committed_artifact(store, request["document_id"])
+def _formula_markers(text):
+    return sorted(re.findall(r"\[\[PBM_.*?(?:\]\]|$)", text, flags=re.MULTILINE))
+
+
+def _retryable_block_ids(artifact):
+    # Prioritize hard source_fallback failures before returned-source blocks so
+    # documents with >1000 retryable blocks recover real failures first.
+    hard_failed = []
+    returned_source_ids = []
+    for page in artifact.get("pages", ()):
+        if _is_parse_failed_page(page):
+            continue
+        for block in page.get("blocks", ()):
+            if block.get("editedByUser") is True:
+                continue
+            status = block.get("status")
+            if status == "source_fallback":
+                hard_failed.append(block["id"])
+                continue
+            source = (block.get("sourceText") or "").strip()
+            translated = (block.get("translatedText") or "").strip()
+            returned_source = (status == "preserved" and bool(block.get("model"))) or (
+                status == "translated" and bool(source) and translated == source
+            )
+            if returned_source:
+                returned_source_ids.append(block["id"])
+    return (hard_failed + returned_source_ids)[:1000]
+
+
+def update_reading_block(store, document_id, block_id, translated_text):
+    doc = store.get(document_id)
+    if doc["status"] in ("running", "cancelling"):
+        raise AppError("当前文档正在翻译，请完成后再修改译文。")
+    if not isinstance(block_id, str) or not block_id or len(block_id) > 256:
+        raise AppError("段落标识无效。")
+    if not isinstance(translated_text, str):
+        raise AppError("译文内容无效。")
+    trimmed = translated_text.strip()
+    if not trimmed or len(trimmed) > 100_000:
+        raise AppError("译文不能为空，且不能超过 100,000 字符。")
+    doc, original_artifact = committed_artifact(store, document_id)
+    artifact = copy.deepcopy(original_artifact)
+    found = False
+    edited_page = None
+    needs_bg_rebuild = False
+    for page in artifact["pages"]:
+        for block in page["blocks"]:
+            if block["id"] != block_id:
+                continue
+            if block.get("kind") in ("formula", "figure", "code"):
+                raise AppError("此类原页区域不支持直接修改译文。")
+            formulas = block.get("inlineMath") or []
+            if formulas:
+                source_template = block.get("sourceTemplate") or ""
+                if _formula_markers(trimmed) != _formula_markers(source_template):
+                    raise AppError("请保留原有的行内公式占位符（[[PBM_...]]）不变。")
+                block["translatedTemplate"] = trimmed
+                readable = trimmed
+                for formula in formulas:
+                    readable = readable.replace(formula["token"], "$" + formula.get("latex", "") + "$")
+                block["translatedText"] = readable
+            else:
+                block["translatedText"] = trimmed
+                block.pop("translatedTemplate", None)
+            block["status"] = "translated"
+            block["editedByUser"] = True
+            block.pop("error", None)
+            if page["blocks"]:
+                page["status"] = "partial" if any(b["status"] == "source_fallback" for b in page["blocks"]) else "completed"
+            edited_page = page
+            bg_blocks = page.get("backgroundBlocks")
+            needs_bg_rebuild = (
+                (bg_blocks is None or block_id not in bg_blocks)
+                and block.get("kind") in ("text", "heading", "list")
+            )
+            found = True
+            break
+        if found:
+            break
+    if not found:
+        raise AppError("未找到需要编辑的译文段落。")
+    blocks = [b for p in artifact["pages"] for b in p["blocks"]]
+    failed_blocks = sum(b["status"] == "source_fallback" for b in blocks)
+    failed_pages = sum(p.get("status") == "source_fallback" for p in artifact["pages"])
+    artifact["status"] = "partial" if failed_blocks or failed_pages else "completed"
+    artifact["translatedBlocks"] = sum(b["status"] == "translated" for b in blocks)
+    artifact["failedBlocks"] = failed_blocks
+    artifact["preservedBlocks"] = sum(b["status"] == "preserved" for b in blocks)
+    artifact["failedPages"] = failed_pages
+    artifact["updatedAt"] = datetime.now(timezone.utc).isoformat()
+    attempt_id = str(uuid.uuid4())
+    previous_reading = Path(doc["reading_path"])
+    with tempfile.TemporaryDirectory(prefix=".pagebridge-edit-", dir=previous_reading.parent.parent) as stage_dir:
+        staged_reading = Path(stage_dir) / "reading.json"
+        if needs_bg_rebuild and edited_page is not None:
+            from reading_background import add_page_background
+            add_page_background(Path(doc["input_path"]), edited_page, reading_path=staged_reading)
+        atomic_json(staged_reading, artifact)
+        read_artifact(staged_reading, doc)
+        digest = sha256(staged_reading)
+        files = {"reading.json": (staged_reading, digest)}
+        for page in artifact["pages"]:
+            if background_digest := page.get("backgroundSHA256"):
+                staged_bg = background_path(staged_reading, page["pageNumber"])
+                background = staged_bg if staged_bg.is_file() else background_path(previous_reading, page["pageNumber"])
+                try:
+                    read_background_file(background, background_digest)
+                except (OSError, ValueError):
+                    raise AppError(f"阅读稿第 {page['pageNumber']} 页背景文件不可用或校验失败。") from None
+                files[background.name] = (background, background_digest)
+        source_language, target_language = artifact.get("sourceLanguage", "en"), artifact.get("targetLanguage", "zh")
+        manifest = dict(protocolVersion=1, jobId=document_id, attemptId=attempt_id, artifactType=ARTIFACT_TYPE,
+                        sourceSHA256=doc["input_sha256"], sourcePages=doc["page_count"], readingSHA256=digest,
+                        selectedPages=artifact["selectedPages"], sourceLanguage=source_language,
+                        targetLanguage=target_language, status=artifact["status"])
+        return store.publish_result(document_id, attempt_id, manifest, files,
+                                    lambda destination: dict(status=artifact["status"], last_error=None,
+                                                             reading_path=str(destination / "reading.json"),
+                                                             reading_sha256=digest,
+                                                             reading_source_language=source_language,
+                                                             reading_target_language=target_language,
+                                                             reading_translate_tables=artifact.get("translateTables", True),
+                                                             reading_pages=artifact["selectedPages"],
+                                                             reading_failed_blocks=failed_blocks,
+                                                             attempt_id=attempt_id,
+                                                             source_language=source_language,
+                                                             target_language=target_language))
+
+
+def _needs_legacy_layout(page):
+    if not page or not page.get("backgroundBlocks"):
+        return False
+    has_cells = any(b.get("sourceType") == "table_cell" for b in page.get("blocks", ()))
+    return "layoutRightEdges" not in page or (has_cells and "cellLayouts" not in page)
+
+
+def persist_legacy_layouts(root, doc, lock_fn):
+    """Persist measured layoutRightEdges / cellLayouts once into immutable layout-cache.json sidecar."""
+    reading_path_str = doc.get("reading_path")
+    if not reading_path_str:
+        return
+    reading_file = Path(reading_path_str).absolute()
+    if not _unredirected(reading_file):
+        return
+    try:
+        expected_sha = doc.get("reading_sha256") or verified_sha256(reading_file)
+        doc_now, artifact = committed_artifact_for_doc(root, doc)
+    except (AppError, OSError):
+        return
+    legacy_pages = [p for p in artifact.get("pages", ()) if _needs_legacy_layout(p)]
+    if not legacy_pages:
+        return
+    edges_by_page = {}
+    cells_by_page = {}
+    with pymupdf.open(doc_now["input_path"]) as pdf:
+        for page in legacy_pages:
+            edges, cells = saved_layouts(page, pdf[page["pageNumber"] - 1], reading_path_str)
+            key = str(page["pageNumber"])
+            edges_by_page[key] = edges
+            cells_by_page[key] = cells
+    sidecar = reading_file.with_name("layout-cache.json")
+    payload = {
+        "schemaVersion": 1,
+        "readingSHA256": expected_sha,
+        "layoutRightEdges": edges_by_page,
+        "cellLayouts": cells_by_page,
+    }
+    with lock_fn(root):
+        from .core import DocumentStore
+        store = DocumentStore(root)
+        current = store.get(doc["id"])
+        if (current.get("status") in ("running", "cancelling")
+                or current.get("reading_path") != reading_path_str
+                or (current.get("reading_sha256") and current.get("reading_sha256") != expected_sha)):
+            return
+        atomic_json(sidecar, payload)
+        _ARTIFACT_CACHE.pop(reading_file, None)
+
+
+def page_result_for_doc(root, doc, request, lock_fn=None):
+    doc, (artifact, pages_by_number, retryable_block_ids, retryable_pages) = _committed_snapshot_for_doc(root, doc)
     number = request.get("page", 0)
     if type(number) is not int or not 0 <= number < doc["page_count"]:
         raise AppError("阅读页码超出原文范围。")
-    selected = next((p for p in artifact["pages"] if p["pageNumber"] == number + 1), None)
+    selected = pages_by_number.get(number + 1)
     # The canvas and the original raster use the same rotated CropBox geometry,
     # including pages outside this translation's selection.
     blocks = copy.deepcopy(selected["blocks"]) if selected else []
-    background_image = _background_image(store, doc, selected) if selected else None
+    root_stub = type("_StoreRoot", (), {"root": Path(root)})()
+    background_image = _background_image(root_stub, doc, selected) if selected else None
+    needs_persist = lock_fn is not None and _needs_legacy_layout(selected)
     with pymupdf.open(doc["input_path"]) as pdf:
         source = pdf[number]
         rect = source.rect
         _add_source_font_sizes(source, blocks)
         edges, cells = saved_layouts(selected, source, doc["reading_path"]) if selected else ({}, {})
+    if needs_persist:
+        try:
+            persist_legacy_layouts(root, doc, lock_fn)
+        except Exception:
+            pass
     decoration_image, decoration_error = None, None
     if selected and selected.get("decorations") and not background_image:
         try:
-            decoration_image = _decoration_image(store, doc, selected)
+            decoration_image = _decoration_image(root_stub, doc, selected)
         except (OSError, ValueError, TypeError, KeyError, RuntimeError):
             decoration_error = "边框预览暂时无法恢复，原 PDF 仍可阅读。"
+    include_decorations = request.get("include_decorations") is not False
     return dict(page=number, page_count=doc["page_count"], selected_pages=artifact["selectedPages"],
                 width=rect.width, height=rect.height,
-                decorations=selected.get("decorations", []) if selected else [],
+                decorations=(selected.get("decorations", []) if selected else []) if include_decorations else [],
                 decorationsImage=decoration_image, decorations_error=decoration_error,
                 backgroundImage=background_image, backgroundBlocks=selected.get("backgroundBlocks") if selected else None,
                 layoutRightEdges=edges, cellLayouts=cells,
                 status=artifact["status"], page_status=selected.get("status", "completed") if selected else "not_selected",
                 error=selected.get("error") if selected else None, blocks=blocks,
+                retryable_block_ids=retryable_block_ids,
+                retryable_pages=retryable_pages,
                 source_sha256=doc["input_sha256"], artifact_sha256=doc["reading_sha256"])
+
+
+def page_result(store, request):
+    return page_result_for_doc(store.root, store.get(request["document_id"]), request)
 
 
 def _add_source_font_sizes(page, blocks):
@@ -267,7 +559,19 @@ def _background_image(store, document, page):
     reading = document["reading_path"]
     if digest := page.get("backgroundSHA256"):
         path = background_path(reading, page["pageNumber"])
+        target = Path(path).absolute()
         try:
+            if _unredirected(target) and target.is_file():
+                stat = target.stat()
+                stamp = (stat.st_mtime_ns, stat.st_size, digest)
+                if _VERIFIED_BACKGROUNDS.get(target) == stamp:
+                    _VERIFIED_BACKGROUNDS.move_to_end(target)
+                    return str(path)
+                read_background_file(path, digest)
+                _VERIFIED_BACKGROUNDS[target] = stamp
+                while len(_VERIFIED_BACKGROUNDS) > 256:
+                    _VERIFIED_BACKGROUNDS.popitem(last=False)
+                return str(path)
             read_background_file(path, digest)
         except (OSError, ValueError):
             raise AppError(f"阅读稿第 {page['pageNumber']} 页背景文件不可用或校验失败。") from None

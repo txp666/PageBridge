@@ -115,6 +115,13 @@ class ServiceTests(unittest.TestCase):
         profile = self.profile()
         with patch("pagebridge.services._request", return_value={"data": [{"id": "b"}, {"id": "a"}, {"id": "b"}]}):
             self.assertEqual(list_models(profile), ["a", "b"])
+        openai_profile = self.profile("openAI")
+        with patch("pagebridge.services._request", return_value={"data": [
+            {"id": "gpt-6.3-astra"}, {"id": "gpt-6-luna"}, {"id": "whisper-1"},
+            {"id": "text-embedding-3-small"}, {"id": "sora-2"}, {"id": "gpt-image-1"},
+            {"id": "no-text", "output_modalities": ["image"]},
+        ]}):
+            self.assertEqual(list_models(openai_profile), ["gpt-6-luna", "gpt-6.3-astra"])
         with patch("pagebridge.services._request", return_value={"choices": [{"finish_reason": "length", "message": {"content": "partial"}}]}):
             with self.assertRaises(AppError):
                 probe_service(profile)
@@ -122,6 +129,7 @@ class ServiceTests(unittest.TestCase):
     def test_openai_probe_uses_supported_reasoning_effort(self):
         for model, effort in [("gpt-6-astra", "low"), ("gpt-6.1-sol", "low"),
                               ("gpt-6.2-astra", "low"), ("gpt-6.2-sol", "low"),
+                              ("gpt-6.3-astra", "low"),
                               ("gpt-6.1-terra", "none"), ("gpt-6-sol", "none"), ("gpt-6-luna", "none"),
                               ("gpt-7-test-model", None)]:
             profile = self.profile("openAI")
@@ -157,6 +165,13 @@ class ServiceTests(unittest.TestCase):
         self.store.delete(first["id"])
         self.assertEqual(self.store.active_id, second["id"])
         self.assertEqual(self.store.vault.get(first["id"]), "")
+
+    def test_http_request_sets_pagebridge_user_agent(self):
+        from pagebridge.services import _http_request
+        req = _http_request("https://api.example.com/v1/models", "fixture-key")
+        ua = req.get_header("User-agent")
+        self.assertTrue(ua.startswith("PageBridge/"), ua)
+        self.assertTrue(ua.endswith(" (Windows)"), ua)
 
     def test_corrupt_state_does_not_get_overwritten(self):
         self.store.path.write_text('{"version":3}')

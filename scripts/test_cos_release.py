@@ -48,13 +48,18 @@ class CosReleaseTests(unittest.TestCase):
     def test_prune_removes_only_known_older_release_files(self):
         cos = Mock()
         prefix = cos_release.PREFIX + '/releases/'
-        names = ['v0.7.2/PageBridge-0.7.2-windows-x64.zip', 'v0.7.2/legacy-appcast.xml',
+        names = ['v0.7.1/PageBridge-0.7.1-windows-x64.zip', 'v0.7.1/legacy-appcast.xml',
+                 'v0.7.2/PageBridge-0.7.2-windows-x64.zip', 'v0.7.2/legacy-appcast.xml',
                  'v0.7.3/PageBridge-0.7.3-windows-x64.zip', 'v0.7.4/appcast.xml',
-                 'v0.7.2/operator-notes.txt', 'latest.json', '../outside.zip']
+                 'v0.7.1/operator-notes.txt', 'latest.json', '../outside.zip']
         cos.get_paginator.return_value.paginate.return_value = [dict(Contents=[dict(Key=prefix + name) for name in names])]
         self.assertEqual(cos_release.prune(cos, 'v0.7.3'), 2)
         self.assertEqual([call.kwargs['Key'] for call in cos.delete_object.call_args_list],
                          [prefix + names[0], prefix + names[1]])
+        cos.delete_object.reset_mock()
+        self.assertEqual(cos_release.prune(cos, 'v0.7.3', keep_previous=0), 4)
+        self.assertEqual([call.kwargs['Key'] for call in cos.delete_object.call_args_list],
+                         [prefix + names[0], prefix + names[1], prefix + names[2], prefix + names[3]])
 
     def release(self, raw):
         def item(name):

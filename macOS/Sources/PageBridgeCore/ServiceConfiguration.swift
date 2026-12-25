@@ -40,7 +40,7 @@ public enum ServiceProvider: String, Codable, CaseIterable, Identifiable, Sendab
         case .deepSeek: return ["deepseek-flash", "deepseek-v4-pro"]
         case .alibaba: return ["qwen-plus", "qwen-flash"]
         case .siliconFlow: return ["deepseek-ai/DeepSeek-V4-Flash"]
-        case .openAI: return ["gpt-6-luna"]
+        case .openAI: return ["gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.3-astra"]
         case .ollama: return ["qwen3.5:35b-a3b-int4"]
         case .custom: return []
         }
@@ -94,6 +94,18 @@ public enum ServiceProxyMode: String, Codable, CaseIterable, Sendable {
     }
 }
 
+public enum CredentialProtection: String, Codable, CaseIterable, Sendable {
+    case automatic = "auto", keychain = "keychain", touchID = "touchID"
+
+    public var title: String {
+        switch self {
+        case .automatic: return "自动"
+        case .keychain: return "登录钥匙串（随系统解锁静默使用）"
+        case .touchID: return "Touch ID（每次启动首次使用需指纹）"
+        }
+    }
+}
+
 public struct ServiceConfiguration: Codable, Identifiable, Equatable, Sendable {
     public var id: UUID
     public var name: String
@@ -106,10 +118,12 @@ public struct ServiceConfiguration: Codable, Identifiable, Equatable, Sendable {
     public var reasoningEffort: ReasoningEffort
     public var proxyMode: ServiceProxyMode
     public var proxyURL: String
+    public var credentialProtection: CredentialProtection
 
     public init(id: UUID = UUID(), name: String, kind: ServiceKind, baseURL: String, model: String,
                 timeoutSeconds: Double = 120, concurrency: Int = 1, provider: ServiceProvider? = nil,
-                reasoningEffort: ReasoningEffort = .automatic, proxyMode: ServiceProxyMode = .system, proxyURL: String = "") {
+                reasoningEffort: ReasoningEffort = .automatic, proxyMode: ServiceProxyMode = .system, proxyURL: String = "",
+                credentialProtection: CredentialProtection = .automatic) {
         self.id = id
         self.name = name
         self.kind = kind
@@ -121,10 +135,11 @@ public struct ServiceConfiguration: Codable, Identifiable, Equatable, Sendable {
         self.reasoningEffort = reasoningEffort
         self.proxyMode = proxyMode
         self.proxyURL = proxyURL
+        self.credentialProtection = credentialProtection
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, kind, provider, baseURL, model, timeoutSeconds, concurrency, reasoningEffort, proxyMode, proxyURL
+        case id, name, kind, provider, baseURL, model, timeoutSeconds, concurrency, reasoningEffort, proxyMode, proxyURL, credentialProtection
     }
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -138,6 +153,7 @@ public struct ServiceConfiguration: Codable, Identifiable, Equatable, Sendable {
         reasoningEffort = try values.decodeIfPresent(ReasoningEffort.self, forKey: .reasoningEffort) ?? .automatic
         proxyMode = try values.decodeIfPresent(ServiceProxyMode.self, forKey: .proxyMode) ?? .system
         proxyURL = try values.decodeIfPresent(String.self, forKey: .proxyURL) ?? ""
+        credentialProtection = try values.decodeIfPresent(CredentialProtection.self, forKey: .credentialProtection) ?? .automatic
         let stored = try values.decodeIfPresent(String.self, forKey: .provider)
         provider = stored.flatMap(ServiceProvider.init(rawValue:)) ?? ServiceProvider.infer(kind: kind, baseURL: baseURL)
         if provider.kind != kind || !provider.accepts(baseURL: baseURL) {
@@ -172,7 +188,7 @@ public struct ServiceConfiguration: Codable, Identifiable, Equatable, Sendable {
 
     private var automaticReasoningEffort: ReasoningEffort? {
         switch model.trimmingCharacters(in: .whitespacesAndNewlines) {
-        case "gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol": return .low
+        case "gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra": return .low
         case "gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna": return ReasoningEffort.none
         default: return nil
         }

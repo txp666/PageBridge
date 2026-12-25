@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct LibraryFolder: Identifiable, Codable, Equatable, Sendable {
@@ -64,6 +65,25 @@ public struct LibraryState: Codable, Equatable, Sendable {
         documents[id.uuidString] ?? LibraryDocumentMetadata()
     }
 
+    public func countDocuments(_ records: [DocumentRecord], filter: LibraryFilter, now: Date = Date()) -> Int {
+        let cutoff = now.addingTimeInterval(-30 * 24 * 60 * 60)
+        var total = 0
+        for record in records {
+            let meta = metadata(for: record.id)
+            let matches: Bool
+            switch filter {
+            case .trash: matches = meta.trashedAt != nil
+            case .all: matches = meta.trashedAt == nil
+            case .uncategorized: matches = meta.trashedAt == nil && meta.folderID == nil
+            case .favorites: matches = meta.trashedAt == nil && meta.isFavorite
+            case .recent: matches = meta.trashedAt == nil && (meta.lastOpenedAt ?? record.importedAt) >= cutoff
+            case .folder(let id): matches = meta.trashedAt == nil && meta.folderID == id
+            }
+            if matches { total += 1 }
+        }
+        return total
+    }
+
     /// Old document records need no migration: absent metadata means unclassified and visible.
     public func filteredDocuments(_ records: [DocumentRecord], filter: LibraryFilter, query: String = "",
                                   sort: LibrarySortOrder = .recentActivity, now: Date = Date()) -> [DocumentRecord] {
@@ -119,6 +139,8 @@ public final class LibraryStore {
     public let root: URL
     public var fileURL: URL { root.appendingPathComponent("library.json") }
     private let lock = NSLock()
+    private var cachedFileStamp: (size: Int64, mtimeSec: Int, mtimeNsec: Int, inode: UInt64)?
+    private var cachedState: LibraryState?
 
     public init(root: URL? = nil) throws {
         self.root = try root ?? DocumentRepository().root
@@ -130,8 +152,22 @@ public final class LibraryStore {
         return try read()
     }
 
+    private func fileStamp() -> (size: Int64, mtimeSec: Int, mtimeNsec: Int, inode: UInt64)? {
+        var st = stat()
+        guard stat(fileURL.path, &st) == 0 else { return nil }
+        return (Int64(st.st_size), st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec, UInt64(st.st_ino))
+    }
+
     private func read() throws -> LibraryState {
-        guard FileManager.default.fileExists(atPath: fileURL.path) else { return LibraryState() }
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            cachedFileStamp = nil; cachedState = nil
+            return LibraryState()
+        }
+        if let stamp = fileStamp(), let cached = cachedFileStamp, let state = cachedState,
+           stamp.size == cached.size && stamp.mtimeSec == cached.mtimeSec
+               && stamp.mtimeNsec == cached.mtimeNsec && stamp.inode == cached.inode {
+            return state
+        }
         let data = try Data(contentsOf: fileURL)
         // Inspect the version before decoding a possibly newer schema. Never reset unreadable metadata.
         guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -146,6 +182,8 @@ public final class LibraryStore {
               Set(state.folders.map { $0.name.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current) }).count == state.folders.count,
               state.documents.allSatisfy({ key, value in UUID(uuidString: key)?.uuidString == key && (value.folderID == nil || ids.contains(value.folderID!)) })
         else { throw LibraryStoreError.invalidData }
+        cachedFileStamp = fileStamp()
+        cachedState = state
         return state
     }
 
@@ -155,6 +193,8 @@ public final class LibraryStore {
         try mutation(&state)
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(state).write(to: fileURL, options: .atomic)
+        cachedFileStamp = fileStamp()
+        cachedState = state
         return state
     }
 

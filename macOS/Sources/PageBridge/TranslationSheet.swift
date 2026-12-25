@@ -13,7 +13,6 @@ struct TranslationSheet: View {
     @State private var glossaryManagerPresented = false
     @State private var append = true
     @State private var translateTables = true
-    @State private var automaticallyContinue = false
     @State private var parseWorkers = 0
     private static let batchLimit = AppModel.translationBatchLimit
 
@@ -50,10 +49,10 @@ struct TranslationSheet: View {
             sourceLanguage = model.selectedDocument?.sourceLanguage ?? "en"
             targetLanguage = model.selectedDocument?.targetLanguage ?? "zh"
             glossaryIDs = model.selectedDocument?.glossaryIDs ?? model.glossaries.lastUsedIDs
-            if pageCount > Self.batchLimit {
-                selectedRange = "custom"
-                if let nextBatch { selectBatch(nextBatch) }
-                else if draftPages.count == pageCount { append = false }
+            if pageCount > Self.batchLimit, !draftPages.isEmpty, draftPages.count < pageCount, let nextBatch {
+                selectBatch(nextBatch)
+            } else if draftPages.count == pageCount {
+                append = false
             }
             dropUnavailableGlossaries()
         }
@@ -98,9 +97,14 @@ struct TranslationSheet: View {
             }
             row("翻译范围") {
                 Picker("翻译范围", selection: $selectedRange) {
-                    Text("全部页面").tag("all").disabled(pageCount > Self.batchLimit)
+                    Text("全部页面").tag("all")
                     Text("指定页面").tag("custom")
                 }.labelsHidden().frame(width: Self.pickerWidth, alignment: .leading)
+            }
+            if selectedRange == "all" && pageCount > AppModel.singleBatchPageLimit {
+                aligned {
+                    hint("大文档将自动分批渐进出稿：首批 4–8 页优先完成立即可读，后续批次自动续译保存。")
+                }
             }
             if selectedRange == "custom" {
                 row("页码") {
@@ -110,11 +114,9 @@ struct TranslationSheet: View {
                 }
                 aligned {
                     VStack(alignment: .leading, spacing: 6) {
-                        hint(pageCount > Self.batchLimit
-                             ? "原文共 \(pageCount) 页，每批最多 \(Self.batchLimit) 页。"
-                             : "请输入原文页码，用逗号分隔。本文件共 \(pageCount) 页。")
+                        hint("请输入原文页码，用逗号分隔（共 \(pageCount) 页）。仅翻译所选范围，页数较多时自动分批渐进出稿。")
                         if let nextBatch {
-                            Button("选下一批（\(batchText(nextBatch))）") { selectBatch(nextBatch) }
+                            Button("选下一批未译页（\(batchText(nextBatch))）") { selectBatch(nextBatch) }
                                 .buttonStyle(.link)
                         }
                     }
@@ -122,12 +124,6 @@ struct TranslationSheet: View {
             }
             if canAppend {
                 aligned { Toggle("追加到现有阅读稿（保留已处理的 \(draftPages.count) 页）", isOn: $append) }
-            }
-            if pageCount > Self.batchLimit {
-                aligned { Toggle("自动完成后续未译页", isOn: $automaticallyContinue) }
-                if automaticallyContinue {
-                    aligned { hint("每批保存后继续。未译段落可在完成后单独重试。") }
-                }
             }
             row("MinerU 并行解析") {
                 Picker("MinerU 并行解析", selection: $parseWorkers) {
@@ -159,6 +155,12 @@ struct TranslationSheet: View {
             aligned {
                 let unavailable = hiddenGlossaries > 0 ? "已隐藏 \(hiddenGlossaries) 个语言不匹配的术语表。" : ""
                 hint(unavailable + "可选多个，同一术语以“我的术语表”为准。")
+            }
+            if selectedGlossaryEntryCount > 5_000 || selectedGlossaryScalarCount > Glossary.maximumCharacters {
+                aligned {
+                    Text("已选术语较多（共 \(selectedGlossaryEntryCount) 条），翻译时将优先保留当前文档出现的术语与“我的术语表”。")
+                        .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                }
             }
         }
     }
@@ -280,6 +282,12 @@ struct TranslationSheet: View {
         glossaryIDs = glossaryIDs.filter { available.contains($0) }
     }
 
+    private var selectedGlossaryEntryCount: Int {
+        glossaryIDs.compactMap { model.glossaries.glossary($0)?.entryCount }.reduce(0, +)
+    }
+    private var selectedGlossaryScalarCount: Int {
+        glossaryIDs.compactMap { model.glossaries.glossary($0)?.text.unicodeScalars.count }.reduce(0, +)
+    }
     private var serviceName: String {
         // Service settings owns provider details; use its user-facing name here.
         model.activeService?.name ?? "尚未配置服务，请先在设置中添加 API"
@@ -288,7 +296,6 @@ struct TranslationSheet: View {
     private func start() {
         pageError = nil
         let range = pages.trimmingCharacters(in: .whitespacesAndNewlines)
-        let batchError = "每批最多翻译 \(Self.batchLimit) 页，请选择页码分批翻译。"
         if selectedRange == "custom" {
             guard !range.isEmpty else { pageError = "请输入要翻译的页码。"; return }
             let existing = appending ? Set(draftPages) : []
@@ -303,18 +310,14 @@ struct TranslationSheet: View {
                 }
                 for number in first...last where !existing.contains(number) {
                     wanted.insert(number)
-                    if wanted.count > Self.batchLimit { pageError = batchError; return }
                 }
             }
             guard !wanted.isEmpty else { pageError = "这些页已在阅读稿中，请选择尚未翻译的页。"; return }
-        } else if pageCount > Self.batchLimit {
-            pageError = batchError
-            return
         }
         model.startTranslation(sourceLanguage: sourceLanguage, targetLanguage: targetLanguage, pages: selectedRange == "custom" ? range : nil,
                                translateTables: appending ? nil : translateTables, parseWorkers: parseWorkers == 0 ? nil : parseWorkers,
                                glossaryIDs: glossaryIDs,
-                               scope: appending ? .append : .full, automaticallyContinue: automaticallyContinue)
+                               scope: appending ? .append : .full, automaticallyContinue: false)
         dismiss()
     }
 }

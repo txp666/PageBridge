@@ -130,9 +130,9 @@ def stage(cos, dist, report, config, pointer):
     pointer.write_text(json.dumps(release) + "\n")
 
 
-def prune(cos, tag):
+def prune(cos, tag, keep_previous=1):
     prefix = f"{PREFIX}/releases/"
-    removed = 0
+    candidates = []
     for page in cos.get_paginator("list_objects_v2").paginate(Bucket=BUCKET, Prefix=prefix):
         for obj in page.get("Contents", []):
             if not obj["Key"].startswith(prefix):
@@ -140,8 +140,14 @@ def prune(cos, tag):
             old_tag, _, name = obj["Key"][len(prefix):].partition("/")
             if VERSION.fullmatch(old_tag) and version_key(old_tag) < version_key(tag):
                 if name in (*verify.asset_names(old_tag[1:]), *LEGACY):
-                    cos.delete_object(Bucket=BUCKET, Key=obj["Key"])
-                    removed += 1
+                    candidates.append((old_tag, obj["Key"]))
+    older_tags = sorted({old_tag for old_tag, _ in candidates}, key=version_key)
+    protected = set(older_tags[-keep_previous:]) if keep_previous > 0 else set()
+    removed = 0
+    for old_tag, key in candidates:
+        if old_tag not in protected:
+            cos.delete_object(Bucket=BUCKET, Key=key)
+            removed += 1
     return removed
 
 

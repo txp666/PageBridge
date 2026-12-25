@@ -11,14 +11,46 @@ namespace PageBridge.Windows;
 internal sealed class ServiceSettingsView : Grid, IDisposable
 {
     private sealed record Provider(string Id, string Title, string Hint, string[] Models);
-    private static readonly Provider[] Providers = [
+    private static readonly Provider[] FallbackProviders = [
         new("deepSeek", "DeepSeek", "服务地址已配置，选择模型并粘贴 API Key 即可。", ["deepseek-flash", "deepseek-v4-pro"]),
         new("alibaba", "阿里云百炼（北京）", "使用北京地域的 API Key；其他地域或专属地址可选“自定义 API”。", ["qwen-plus", "qwen-flash"]),
         new("siliconFlow", "硅基流动（中国站）", "使用中国站 API Key；国际站可选“自定义 API”。", ["deepseek-ai/DeepSeek-V4-Flash"]),
-        new("openAI", "OpenAI", "服务地址已配置，选择模型并粘贴 API Key 即可。", ["gpt-6-luna"]),
+        new("openAI", "OpenAI", "服务地址已配置，选择模型并粘贴 API Key 即可。", ["gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.3-astra"]),
         new("ollama", "Ollama · 本机", "启动本机 Ollama 后，点击“获取模型”选择已下载的模型。", ["qwen3.5:35b-a3b-int4"]),
         new("custom", "自定义 API", "连接支持 OpenAI Chat Completions 的服务。", [])
     ];
+    private static readonly HashSet<string> FallbackRequiredReasoningModels = new(StringComparer.Ordinal) {
+        "gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra"
+    };
+    private static readonly (Provider[] Providers, HashSet<string> RequiredReasoning) Capabilities = LoadCapabilities();
+    private static readonly Provider[] Providers = Capabilities.Providers;
+    private static readonly HashSet<string> RequiredReasoningModels = Capabilities.RequiredReasoning;
+
+    private static (Provider[], HashSet<string>) LoadCapabilities()
+    {
+        try
+        {
+            using var stream = typeof(ServiceSettingsView).Assembly.GetManifestResourceStream("model-capabilities.json");
+            if (stream is null) return (FallbackProviders, FallbackRequiredReasoningModels);
+            var root = JsonNode.Parse(stream);
+            var list = new List<Provider>();
+            var required = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var entry in root?["providers"]?.AsArray() ?? [])
+            {
+                if (entry is not JsonObject obj) continue;
+                string id = Text(obj, "id"), title = Text(obj, "title"), hint = Text(obj, "setupHint");
+                if (id == "") continue;
+                var models = (obj["suggestedModels"]?.AsArray() ?? []).Select(n => n?.GetValue<string>() ?? "").Where(m => m != "").ToArray();
+                list.Add(new Provider(id, title, hint, models));
+                if (id == "openAI" && obj["models"] is JsonObject modelMap)
+                    foreach (var kv in modelMap)
+                        if (Text(kv.Value?["reasoning"], "mode") == "required") required.Add(kv.Key);
+            }
+            if (list.Count > 0) return (list.ToArray(), required.Count > 0 ? required : FallbackRequiredReasoningModels);
+        }
+        catch { }
+        return (FallbackProviders, FallbackRequiredReasoningModels);
+    }
     private readonly BackendClient backend;
     private readonly SolidColorBrush background = new(), card = new(), secondary = new(), line = new(), selected = new(), accent = Brush(0x1687f8);
     private readonly StackPanel profilesPanel = new() { Spacing = 5 };
@@ -418,7 +450,7 @@ internal sealed class ServiceSettingsView : Grid, IDisposable
     {
         selectedEffort ??= (reasoning.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "auto";
         string selectedModel = manualModel.Text.Trim();
-        bool required = selectedModel is "gpt-6-astra" or "gpt-6.1-sol" or "gpt-6.2-astra" or "gpt-6.2-sol";
+        bool required = RequiredReasoningModels.Contains(selectedModel);
         bool available = Text(current, "provider") == "openAI" && selectedModel.Length > 0;
         var previous = filling; filling = true;
         reasoning.Items.Clear();
@@ -562,7 +594,7 @@ internal sealed class ServiceSettingsView : Grid, IDisposable
         resetButton.IsEnabled = !saving && Dirty;
         foreach (var control in new Control[] { provider, model, reasoning, name, address, localAddress, manualModel, key, timeout, concurrency, proxyMode, proxyAddress, advanced }) control.IsEnabled = !saving;
         foreach (var row in profilesPanel.Children.OfType<Button>()) row.IsEnabled = !saving;
-        if (updateStatus) SetStatus(Dirty ? "●  有未保存的更改" : "密钥由 Windows 凭据管理器保管");
+        if (updateStatus) SetStatus(Dirty ? "●  有未保存的更改" : $"密钥由 Windows 凭据管理器保管 · PageBridge {AppVersion.Display} (x64)");
     }
 
     private void RenderProfiles()

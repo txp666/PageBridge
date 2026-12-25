@@ -78,6 +78,20 @@ final class ServiceConfigurationTests: XCTestCase {
         XCTAssertThrowsError(try config.validate())
     }
 
+    func testConnectionRequestsSetPageBridgeUserAgent() throws {
+        var config = customAPI
+        config.baseURL = "https://api.example.com/v1"
+        let modelsReq = try ServiceConnectionTester.modelsRequest(service: config, apiKey: "fixture-key")
+        let chatReq = try ServiceConnectionTester.chatRequest(service: config, key: "fixture-key",
+                                                              messages: [["role": "user", "content": "hi"]],
+                                                              maxTokens: 64, temperature: 0.1)
+        for request in [modelsReq, chatReq] {
+            let ua = request.value(forHTTPHeaderField: "User-Agent") ?? ""
+            XCTAssertTrue(ua.hasPrefix("PageBridge/"), ua)
+            XCTAssertTrue(ua.hasSuffix(" (macOS)"), ua)
+        }
+    }
+
     func testConnectionTestRequiresActualText() throws {
         let openAI = Data(#"{"choices":[{"message":{"content":"文档已准备就绪。"}}]}"#.utf8)
         XCTAssertEqual(try ServiceConnectionTester.parseResponse(openAI, kind: .openAI), "文档已准备就绪。")

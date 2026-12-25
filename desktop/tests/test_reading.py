@@ -281,6 +281,19 @@ class ReadingTests(unittest.TestCase):
         with self.assertRaisesRegex(AppError, "不能覆盖"):
             self.call("export_annotations", source_sha256=digest, destination=str(link))
 
+    def test_owner_password_edit_restricted_pdf_supports_page_text_and_annotations(self):
+        restricted = self.root / "edit-restricted.pdf"
+        with pymupdf.open() as pdf:
+            page = pdf.new_page(width=400, height=500)
+            page.insert_text((40, 60), "Restricted editing text", fontsize=14)
+            pdf.save(restricted, encryption=pymupdf.PDF_ENCRYPT_AES_256, owner_pw="owner-only", user_pw="",
+                     permissions=pymupdf.PDF_PERM_PRINT)
+        self.doc = self.store.import_pdf(restricted)
+        page = self.call("page_text", page=0)
+        self.assertIn("Restricted", "".join(token["text"] for token in page["tokens"]))
+        saved = self.add(note="可批注只读限制的 PDF")
+        self.assertEqual(saved["annotations"][0]["note"], "可批注只读限制的 PDF")
+
     @unittest.skipIf(os.name == "nt", "Windows symlink privileges differ")
     def test_redirected_annotation_directory_is_rejected(self):
         outside = self.root / "outside"

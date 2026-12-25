@@ -23,6 +23,16 @@ public struct EngineService: Codable, Sendable {
     }
 }
 
+public struct ExportNotePayload: Codable, Sendable, Equatable {
+    public var page: Int
+    public var kind: String
+    public var selectedText: String
+    public var note: String
+    public init(page: Int, kind: String, selectedText: String, note: String) {
+        self.page = page; self.kind = kind; self.selectedText = selectedText; self.note = note
+    }
+}
+
 public struct WorkerRequest: Codable, Sendable {
     public var protocolVersion = 1
     public var jobId: String
@@ -36,6 +46,7 @@ public struct WorkerRequest: Codable, Sendable {
     public var service: EngineService?
     public var readingPath: String?
     public var retryBlockIds: [String]?
+    public var retryPages: [Int]?
     public var glossary: String?
     public var retryTerms: [String]?
     public var appendPages: Bool?
@@ -43,20 +54,24 @@ public struct WorkerRequest: Codable, Sendable {
     public var parseWorkers: Int?
     public var outputPath: String?
     public var kind: String?
+    public var documentTitle: String?
+    public var notes: [ExportNotePayload]?
     public init(action: String, jobID: UUID = UUID(), attemptID: UUID = UUID(), inputPath: String? = nil,
                 outputDirectory: String? = nil, sourceLanguage: String = "en", targetLanguage: String = "zh",
                 pages: String? = nil, service: EngineService? = nil, readingPath: String? = nil,
-                retryBlockIds: [String]? = nil, glossary: String? = nil, retryTerms: [String]? = nil,
+                retryBlockIds: [String]? = nil, retryPages: [Int]? = nil, glossary: String? = nil, retryTerms: [String]? = nil,
                 appendPages: Bool? = nil, translateTables: Bool? = nil, parseWorkers: Int? = nil,
-                outputPath: String? = nil, kind: String? = nil) {
+                outputPath: String? = nil, kind: String? = nil,
+                documentTitle: String? = nil, notes: [ExportNotePayload]? = nil) {
         self.jobId = jobID.uuidString; self.attemptId = attemptID.uuidString; self.action = action
         self.inputPath = inputPath; self.outputDirectory = outputDirectory
         self.sourceLanguage = sourceLanguage; self.targetLanguage = targetLanguage
         self.pages = pages; self.service = service
-        self.readingPath = readingPath; self.retryBlockIds = retryBlockIds; self.glossary = glossary
+        self.readingPath = readingPath; self.retryBlockIds = retryBlockIds; self.retryPages = retryPages; self.glossary = glossary
         self.retryTerms = retryTerms; self.appendPages = appendPages; self.translateTables = translateTables
         self.parseWorkers = parseWorkers
         self.outputPath = outputPath; self.kind = kind
+        self.documentTitle = documentTitle; self.notes = notes
     }
 }
 
@@ -78,6 +93,8 @@ public struct WorkerEvent: Codable, Sendable {
     public var pageCount: Int?
     public var selectedPages: [Int]?
     public var batchPartial: Bool?
+    public var rateLimitPaused: Bool?
+    public var retryAfterSeconds: Double?
     public var terms: [TermSuggestion]?
     public var retranslatedBlocks: Int?
     public var layoutRightEdges: [String: [String: Double]]?

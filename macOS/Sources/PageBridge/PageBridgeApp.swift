@@ -30,7 +30,9 @@ struct PageBridgeApp: App {
             CommandGroup(replacing: .newItem) {
                 Button("添加 PDF…") { model.importPDFs() }.keyboardShortcut("o")
                 Button("导出译文 PDF") { model.exportSelected(.translated) }.keyboardShortcut("e", modifiers: [.command, .shift]).disabled(!model.canExport(.translated))
-                Button("导出双语 PDF") { model.exportSelected(.bilingual) }.disabled(!model.canExport(.bilingual))
+                Button("导出并排双语 PDF") { model.exportSelected(.bilingualSideBySide) }.disabled(!model.canExport(.bilingualSideBySide))
+                Button("导出交错双语 PDF") { model.exportSelected(.bilingual) }.disabled(!model.canExport(.bilingual))
+                Button("导出双语 Markdown…") { model.exportSelected(.markdownBilingual) }.disabled(!model.canExport(.markdownBilingual))
             }
             CommandGroup(replacing: .appSettings) {
                 Button("翻译服务…") { model.settingsPresented = true }.keyboardShortcut(",")
@@ -39,8 +41,10 @@ struct PageBridgeApp: App {
             }
             CommandGroup(after: .textEditing) {
                 Button("搜索文档") { model.searchPresented = true }.keyboardShortcut("f").disabled(model.selectedDocument == nil)
+                Button("查找下一项") { model.requestSearchStep(1) }.keyboardShortcut("g").disabled(!model.searchPresented || model.searchHits.isEmpty)
+                Button("查找上一项") { model.requestSearchStep(-1) }.keyboardShortcut("g", modifiers: [.command, .shift]).disabled(!model.searchPresented || model.searchHits.isEmpty)
                 Button("搜索全部文档…") { model.librarySearchPresented = true }.keyboardShortcut("f", modifiers: [.command, .shift])
-                Button("加入术语…") { model.addTermRequest = .init(source: "") }.disabled(model.selectedDocument == nil)
+                Button("加入术语…") { model.addTermRequest = .init(source: model.activeSelectionText) }.keyboardShortcut("d", modifiers: [.command, .shift]).disabled(model.selectedDocument == nil)
             }
         }
     }
@@ -71,5 +75,5 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.cancelTranslation()
         return .terminateLater
     }
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 }

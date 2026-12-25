@@ -12,6 +12,8 @@ public sealed partial class MainWindow
     private readonly Button readingPageNotice = new() { MinWidth = 0, MinHeight = 0, Height = 25, Padding = new Thickness(6, 0, 0, 0), BorderThickness = new Thickness(0),
         Background = Clear, HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Right,
         VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed };
+    private readonly Button retryAllFailedButton = new() { FontSize = 10.5, MinWidth = 0, MinHeight = 0, Height = 24, Padding = new Thickness(6, 0, 6, 0),
+        Margin = new Thickness(6, 0, 0, 0), BorderThickness = new Thickness(0), Background = Clear, VerticalAlignment = VerticalAlignment.Center, Visibility = Visibility.Collapsed };
     private bool structuredActive;
     private bool HasReading => Text(selected, "reading_path") != "";
 
@@ -37,12 +39,18 @@ public sealed partial class MainWindow
         var header = (Grid)rightPane.Children[0];
         header.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         header.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+        header.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         Grid.SetColumn(translatedLanguage, 1); translatedLanguage.VerticalAlignment = VerticalAlignment.Center;
         translatedLanguage.TextTrimming = TextTrimming.CharacterEllipsis;
         readingPageNotice.Content = readingPageNoticeText;
         AutomationProperties.SetAutomationId(readingPageNotice, "StructuredReadingPageNotice");
         readingPageNotice.Click += (_, _) => structuredReading.CurrentPageDetails()?.ShowAt(readingPageNotice);
         Grid.SetColumn(readingPageNotice, 1); header.Children.Add(readingPageNotice);
+        AutomationProperties.SetAutomationId(retryAllFailedButton, "RetryAllFailedBlocksButton");
+        retryAllFailedButton.Click += (_, _) => _ = Attempt(() => RunTranslationAsync(
+            structuredReading.RetryableBlockIds.Count > 0 ? structuredReading.RetryableBlockIds : null,
+            retryPages: structuredReading.RetryablePages.Count > 0 ? structuredReading.RetryablePages : null));
+        Grid.SetColumn(retryAllFailedButton, 2); header.Children.Add(retryAllFailedButton);
         // The page notice button is taller than the original's plain title.
         // Equal header heights keep both viewports on the same baseline.
         var originalHeader = (FrameworkElement)leftPane.Children[0];
@@ -60,8 +68,20 @@ public sealed partial class MainWindow
                 originalPages.SetSearchHits(new JsonArray(hit)); originalPages.RevealSearchHit(hit);
             }
         };
-        structuredReading.RetryRequested += id => Attempt(() => RunTranslationAsync(id));
-        structuredReading.AddTermRequested += context => _ = Attempt(() => AddTermDialogAsync("", context));
+        structuredReading.RetryRequested += id => Attempt(() => RunTranslationAsync(new[] { id }));
+        structuredReading.RetryPageRequested += pageIndex => Attempt(() => RunTranslationAsync(null, retryPages: new[] { pageIndex }));
+        structuredReading.EditBlockRequested += async (id, text) =>
+        {
+            await UpdateReadingBlockAsync(id, text);
+            if (documentSearchBar.Visibility == Visibility.Visible && documentQuery.Text.Trim().Length > 0)
+                await Attempt(SearchDocumentAsync);
+        };
+        structuredReading.AddTermRequested += (sourceCtx, translatedCtx) => _ = Attempt(() => AddTermDialogAsync("", sourceCtx, translatedCtx));
+        structuredReading.AskAssistantRequested += (pageIdx, excerpt) => _ = Attempt(async () =>
+        {
+            await ShowInspectorAsync("assistant");
+            assistantPanel.UseCustomSelectionContext(pageIdx, excerpt);
+        });
         ApplyStructuredVisibility();
     }
 
@@ -123,6 +143,13 @@ public sealed partial class MainWindow
                 ToolTipService.SetToolTip(readingPageNotice, description.Length > 0 ? description : null);
                 AutomationProperties.SetName(readingPageNotice, description);
                 AutomationProperties.SetHelpText(readingPageNotice, description);
+                int failedPages = HasReading ? structuredReading.RetryablePages.Count : 0;
+                int failedBlocks = HasReading ? structuredReading.RetryableBlockIds.Count : 0;
+                retryAllFailedButton.Visibility = (failedPages > 0 || failedBlocks > 0) ? Visibility.Visible : Visibility.Collapsed;
+                retryAllFailedButton.Content = failedPages > 0 && failedBlocks > 0
+                    ? $"重试未完成（{failedPages} 页 · {failedBlocks} 段）"
+                    : failedPages > 0 ? $"重试失败页（{failedPages} 页）" : $"重试未译（{failedBlocks}）";
+                retryAllFailedButton.IsEnabled = translationCancellation is null && !translationPreparing;
             }
         }
     }

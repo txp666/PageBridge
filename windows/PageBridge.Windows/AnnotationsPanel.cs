@@ -22,7 +22,7 @@ internal sealed class AnnotationsPanel : Grid, IDisposable
     private readonly TextBlock emptyTitle = new() { Text = "还没有批注", FontSize = 16, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, TextAlignment = TextAlignment.Center };
     private readonly TextBlock emptyDescription = new() { Text = "在 PDF 中选择文字以高亮或划线，也可以为当前页写笔记、添加书签。", FontSize = 12, Opacity = .65, TextWrapping = TextWrapping.Wrap, TextAlignment = TextAlignment.Center };
     private readonly TextBlock status = new() { FontSize = 11, TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
-    private readonly Button newNoteButton, highlightButton, underlineButton, bookmarkButton, pdfButton, notesButton;
+    private readonly Button newNoteButton, highlightButton, underlineButton, bookmarkButton, pdfButton, notesButton, copyNotesButton;
     private readonly SolidColorBrush lineBrush = new(Colors.Gray);
     private readonly List<Button> rowActions = [];
     private JsonArray annotations = [];
@@ -75,11 +75,13 @@ internal sealed class AnnotationsPanel : Grid, IDisposable
         empty.Children.Add(bubble); empty.Children.Add(emptyTitle); empty.Children.Add(emptyDescription);
         content.Children.Add(empty); Grid.SetRow(content, 1); Children.Add(content);
 
-        var footer = new Grid { Padding = new Thickness(12, 12, 12, 12), ColumnSpacing = 8, BorderThickness = new Thickness(0, 1, 0, 0), BorderBrush = lineBrush };
-        footer.ColumnDefinitions.Add(new()); footer.ColumnDefinitions.Add(new());
+        var footer = new Grid { Padding = new Thickness(12, 12, 12, 12), ColumnSpacing = 6, BorderThickness = new Thickness(0, 1, 0, 0), BorderBrush = lineBrush };
+        footer.ColumnDefinitions.Add(new()); footer.ColumnDefinitions.Add(new()); footer.ColumnDefinitions.Add(new());
         pdfButton = TextButton("导出批注 PDF", "AnnotationExportPDF", () => ExportAsync("pdf"));
         notesButton = TextButton("导出笔记", "AnnotationExportMarkdown", () => ExportAsync("markdown"));
+        copyNotesButton = TextButton("复制笔记", "AnnotationCopyMarkdown", CopyNotesMarkdownAsync);
         footer.Children.Add(pdfButton); Grid.SetColumn(notesButton, 1); footer.Children.Add(notesButton);
+        Grid.SetColumn(copyNotesButton, 2); footer.Children.Add(copyNotesButton);
         Grid.SetRow(footer, 2); Children.Add(footer);
         Loaded += (_, _) => ApplyTheme(); ActualThemeChanged += (_, _) => ApplyTheme();
         ApplyTheme(); UpdateEnabled();
@@ -204,6 +206,30 @@ internal sealed class AnnotationsPanel : Grid, IDisposable
     }
 
     private Task ExportAsync(string kind) => sourceSHA.Length > 0 ? export(kind, sourceSHA) : Task.CompletedTask;
+
+    private Task CopyNotesMarkdownAsync()
+    {
+        if (annotations.Count == 0) return Task.CompletedTask;
+        var lines = new List<string> { "# 阅读笔记", "" };
+        foreach (var item in annotations.OfType<JsonObject>().OrderBy(Page).ThenBy(i => Number(i, "created_at")))
+        {
+            lines.Add($"## 第 {Page(item) + 1} 页 · {KindTitle(Text(item, "kind"))}");
+            lines.Add("");
+            string quote = Text(item, "selected_text");
+            if (quote.Length > 0)
+            {
+                foreach (var line in quote.Replace("\r\n", "\n").Split('\n')) lines.Add("> " + line);
+                lines.Add("");
+            }
+            string note = Text(item, "note");
+            if (note.Length > 0) { lines.Add(note); lines.Add(""); }
+        }
+        var pkg = new global::Windows.ApplicationModel.DataTransfer.DataPackage();
+        pkg.SetText(string.Join("\n", lines).TrimEnd() + "\n");
+        global::Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(pkg);
+        SetStatus("已复制阅读笔记（Markdown）");
+        return Task.CompletedTask;
+    }
     private bool Current(int version, string id) => !disposed && version == generation && documentId == id;
 
     private void ApplyEnvelope(JsonNode? result)
@@ -247,6 +273,7 @@ internal sealed class AnnotationsPanel : Grid, IDisposable
     {
         bool active = !disposed && documentId.Length > 0 && sourceSHA.Length > 0 && !busy && !editing;
         newNoteButton.IsEnabled = bookmarkButton.IsEnabled = pdfButton.IsEnabled = notesButton.IsEnabled = active;
+        copyNotesButton.IsEnabled = active && annotations.Count > 0;
         highlightButton.IsEnabled = underlineButton.IsEnabled = active && selectionAvailable;
         foreach (var action in rowActions) action.IsEnabled = active;
         bool bookmarked = annotations.OfType<JsonObject>().Any(item => Text(item, "kind") == "bookmark" && Page(item) == currentPage);

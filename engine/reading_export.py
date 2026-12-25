@@ -228,7 +228,6 @@ def translate_page(document, index, page_result, keep, outlines=()):
             _embolden(overlay[-1])
         for rect, rgb in fills:
             overlay[0].draw_rect(rect, color=None, fill=[value / 255 for value in rgb], overlay=False)
-        overlay.subset_fonts()
         # The overlay is drawn in displayed page space. Map it onto the unrotated page.
         rotation = page.rotation
         page.set_rotation(0)
@@ -263,7 +262,53 @@ async def _checkpoint():
     await asyncio.sleep(0.01)
 
 
+def _copy_links(target_page, source_page, x_offset: float, clip_rect: pymupdf.Rect):
+    for raw_link in source_page.get_links():
+        link = {k: v for k, v in raw_link.items() if k not in ("xref", "id")}
+        from_rect = link.get("from")
+        if from_rect is None:
+            continue
+        shifted = pymupdf.Rect(from_rect) + (x_offset, 0, x_offset, 0)
+        shifted = shifted & clip_rect
+        if shifted.is_empty:
+            continue
+        link["from"] = shifted
+        if isinstance(link.get("to"), pymupdf.Point) and x_offset:
+            link["to"] = pymupdf.Point(link["to"].x + x_offset, link["to"].y)
+        try:
+            target_page.insert_link(link)
+        except Exception:
+            pass
+
+
+def _build_side_by_side(data: bytes, work: pymupdf.Document, count: int) -> pymupdf.Document:
+    """Create a 2-up landscape vector PDF placing original on the left and translated on the right."""
+    result = pymupdf.open()
+    with pymupdf.open(stream=data, filetype="pdf") as orig:
+        for idx in range(count):
+            w, h = orig[idx].rect.width, orig[idx].rect.height
+            spread = result.new_page(width=w * 2, height=h)
+            left_rect = pymupdf.Rect(0, 0, w, h)
+            right_rect = pymupdf.Rect(w, 0, w * 2, h)
+            spread.show_pdf_page(left_rect, orig, idx)
+            spread.show_pdf_page(right_rect, work, idx)
+            spread.draw_line(pymupdf.Point(w, 0), pymupdf.Point(w, h), color=(0.84, 0.84, 0.84), width=0.5)
+            _copy_links(spread, orig[idx], 0.0, left_rect)
+            _copy_links(spread, work[idx], w, right_rect)
+        toc = orig.get_toc(simple=True)
+        if toc:
+            try:
+                result.set_toc(toc)
+            except Exception:
+                pass
+    return result
+
+
 async def export(request, events):
+    if request.get("kind") in ("markdown_translated", "markdown_bilingual"):
+        import reading_markdown
+        await reading_markdown.export_markdown(request, events)
+        return
     output = _target(request)
     try:
         # One in-memory copy: the hash, every page and both outputs come from the same bytes.
@@ -311,6 +356,8 @@ async def export(request, events):
                 # Insert from the end so earlier positions stay valid; original pages keep their links.
                 for number in reversed(selected):
                     result.insert_pdf(work, from_page=number - 1, to_page=number - 1, start_at=number)
+            elif request["kind"] == "bilingual_side_by_side":
+                result = _build_side_by_side(data, work, count)
             else:
                 result = work
         except Exception:
@@ -321,6 +368,7 @@ async def export(request, events):
             descriptor, temporary = tempfile.mkstemp(prefix=".pagebridge-export-", suffix=".pdf", dir=output.parent)
             os.close(descriptor)
             try:
+                result.subset_fonts()
                 result.save(temporary, garbage=4, deflate=True)
             finally:
                 if result is not work:
@@ -339,7 +387,7 @@ async def export(request, events):
         finally:
             if temporary and os.path.exists(temporary):
                 os.remove(temporary)
-    title = "双语" if request["kind"] == "bilingual" else "译文"
+    title = {"bilingual": "交错双语", "bilingual_side_by_side": "并排双语"}.get(request["kind"], "译文")
     message = f"{title} PDF 已导出。"
     if unplaced_pages:
         locations = "、".join(map(str, unplaced_pages[:8])) + (" 等" if len(unplaced_pages) > 8 else "")

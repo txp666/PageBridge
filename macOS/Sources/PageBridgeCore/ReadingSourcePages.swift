@@ -5,11 +5,23 @@ public struct ReadingPageRequest: Hashable, Sendable {
     let url: URL
     let page: Int
     let readingPath: String?
+    let contentToken: String?
 
-    public init(url: URL, page: Int, readingPath: String?) {
+    public init(url: URL, page: Int, readingPath: String?, contentToken: String? = nil) {
         self.url = url
         self.page = page
         self.readingPath = readingPath
+        self.contentToken = contentToken ?? readingPath
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.url == rhs.url && lhs.page == rhs.page && lhs.contentToken == rhs.contentToken
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(url)
+        hasher.combine(page)
+        hasher.combine(contentToken)
     }
 }
 
@@ -21,13 +33,16 @@ public final class ReadingSourcePage: @unchecked Sendable {
     public let size: CGSize
     public let backgroundImage: NSImage?
     public let fontSizes: [String: CGFloat]
+    public let mathCrops: [String: [String: StructuredReadingInlineImage]]
 
-    init(request: ReadingPageRequest, image: NSImage, size: CGSize, background: NSImage?, fontSizes: [String: CGFloat]) {
+    init(request: ReadingPageRequest, image: NSImage, size: CGSize, background: NSImage?,
+         fontSizes: [String: CGFloat], mathCrops: [String: [String: StructuredReadingInlineImage]] = [:]) {
         self.request = request
         self.image = image
         self.size = size
         self.backgroundImage = background
         self.fontSizes = fontSizes
+        self.mathCrops = mathCrops
     }
 }
 
@@ -36,7 +51,7 @@ public actor ReadingSourcePages {
     private var url: URL?
     private let pages = NSCache<NSNumber, ReadingSourcePage>()
 
-    public init() { pages.totalCostLimit = 96 * 1024 * 1024 }
+    public init() { pages.totalCostLimit = 192 * 1024 * 1024 }
 
     public func page(_ request: ReadingPageRequest, metadata: StructuredReadingPage?) -> ReadingSourcePage? {
         guard !Task.isCancelled else { return nil }
@@ -61,11 +76,16 @@ public actor ReadingSourcePages {
             image = page.thumbnail(of: CGSize(width: size.width * scale, height: size.height * scale), for: .cropBox)
         }
         var sizes: [String: CGFloat] = [:]
+        var crops: [String: [String: StructuredReadingInlineImage]] = [:]
         for block in blocks {
             guard !Task.isCancelled else { return nil }
             sizes[block.id] = fontSize(for: block, on: page)
+            if block.inlineMath?.isEmpty == false {
+                crops[block.id] = StructuredReadingMathImages.crops(for: block, image: image, pageSize: size)
+            }
         }
-        let result = ReadingSourcePage(request: request, image: image, size: size, background: background, fontSizes: sizes)
+        let result = ReadingSourcePage(request: request, image: image, size: size, background: background,
+                                       fontSizes: sizes, mathCrops: crops)
         func bytes(_ image: NSImage) -> Int {
             image.representations.reduce(0) { $0 + max(0, $1.pixelsWide) * max(0, $1.pixelsHigh) * 4 }
         }

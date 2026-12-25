@@ -49,7 +49,8 @@ public struct CacheStorage: Sendable {
     public func usage() throws -> [CacheCategory: CacheUsage] {
         let repository = try DocumentRepository(root: root)
         return try locations(in: repository.loadDocuments()).mapValues { urls in
-            CacheUsage(locations: urls, bytes: urls.reduce(0) { $0 + allocatedBytes(at: $1) })
+            var seenInodes = Set<FileInode>()
+            return CacheUsage(locations: urls, bytes: urls.reduce(0) { $0 + allocatedBytes(at: $1, seenInodes: &seenInodes) })
         }
     }
 
@@ -168,11 +169,55 @@ public struct CacheStorage: Sendable {
         return unreadable
     }
 
+    private struct FileStatStamp: Equatable {
+        let size: Int64
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let inode: UInt64
+    }
+    private struct RuntimeDirStamp: Equatable {
+        let ready: FileStatStamp
+        let setupLog: FileStatStamp?
+        let item: FileStatStamp?
+    }
+    private static let runtimeBytesLock = NSLock()
+    private static var runtimeBytesCache: [String: (stamp: RuntimeDirStamp, bytes: Int64)] = [:]
+
+    public static func resetRuntimeBytesCache() {
+        runtimeBytesLock.lock()
+        runtimeBytesCache.removeAll()
+        runtimeBytesLock.unlock()
+    }
+
+    private static func statStamp(_ url: URL, requireRegular: Bool = false) -> FileStatStamp? {
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return nil }
+        if requireRegular && (st.st_mode & S_IFMT) != S_IFREG { return nil }
+        return FileStatStamp(size: Int64(st.st_size), mtimeSec: st.st_mtimespec.tv_sec,
+                             mtimeNsec: st.st_mtimespec.tv_nsec, inode: UInt64(st.st_ino))
+    }
+
+    private func runtimeDirStamp(for item: URL) -> RuntimeDirStamp? {
+        let name = item.lastPathComponent
+        guard name == ".venv" || name == "python" || name.hasPrefix("base-python-") else { return nil }
+        let runtime = item.deletingLastPathComponent()
+        guard let ready = Self.statStamp(runtime.appendingPathComponent("ready.json"), requireRegular: true) else {
+            return nil
+        }
+        let setupLog = Self.statStamp(runtime.appendingPathComponent("setup.log"))
+        let itemStamp = Self.statStamp(item)
+        return RuntimeDirStamp(ready: ready, setupLog: setupLog, item: itemStamp)
+    }
+
     private func matchesSavedReading(_ staged: URL, saved: URL) -> Bool {
         let folder = saved.deletingLastPathComponent()
         guard isDirectory(folder), isDirectory(folder.deletingLastPathComponent()) else { return false }
         func identical(_ left: URL, _ right: URL) -> Bool {
-            isFile(left) && isFile(right) && FileManager.default.contentsEqual(atPath: left.path, andPath: right.path)
+            guard isFile(left), isFile(right) else { return false }
+            let leftSize = try? left.resourceValues(forKeys: [.fileSizeKey]).fileSize
+            let rightSize = try? right.resourceValues(forKeys: [.fileSizeKey]).fileSize
+            if let leftSize, let rightSize, leftSize != rightSize { return false }
+            return FileManager.default.contentsEqual(atPath: left.path, andPath: right.path)
         }
         guard identical(staged, saved),
               let files = try? FileManager.default.contentsOfDirectory(at: staged.deletingLastPathComponent(),
@@ -181,11 +226,41 @@ public struct CacheStorage: Sendable {
             .allSatisfy { identical($0, folder.appendingPathComponent($0.lastPathComponent)) }
     }
 
-    private func allocatedBytes(at url: URL) -> Int64 {
+    private struct FileInode: Hashable {
+        let device: UInt64
+        let inode: UInt64
+    }
+
+    private func allocatedBytes(at url: URL, seenInodes: inout Set<FileInode>) -> Int64 {
+        if let stamp = runtimeDirStamp(for: url) {
+            let key = url.resolvingSymlinksInPath().standardizedFileURL.path
+            Self.runtimeBytesLock.lock()
+            let cached = Self.runtimeBytesCache[key]
+            Self.runtimeBytesLock.unlock()
+            if let cached, cached.stamp == stamp { return cached.bytes }
+            var runtimeSeen = Set<FileInode>()
+            let computed = computeAllocatedBytes(at: url, seenInodes: &runtimeSeen)
+            Self.runtimeBytesLock.lock()
+            Self.runtimeBytesCache[key] = (stamp, computed)
+            Self.runtimeBytesLock.unlock()
+            return computed
+        }
+        return computeAllocatedBytes(at: url, seenInodes: &seenInodes)
+    }
+
+    private func computeAllocatedBytes(at url: URL, seenInodes: inout Set<FileInode>) -> Int64 {
         func fileBytes(_ file: URL) -> Int64 {
-            guard let values = try? file.resourceValues(forKeys: Self.sizeKeys),
-                  values.isRegularFile == true, values.isSymbolicLink == false else { return 0 }
-            return Int64(values.totalFileAllocatedSize ?? values.fileSize ?? 0)
+            var st = stat()
+            guard lstat(file.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return 0 }
+            if st.st_nlink > 1 {
+                let id = FileInode(device: UInt64(st.st_dev), inode: UInt64(st.st_ino))
+                if !seenInodes.insert(id).inserted { return 0 }
+            }
+            if let values = try? file.resourceValues(forKeys: Self.sizeKeys),
+               let allocated = values.totalFileAllocatedSize ?? values.fileSize {
+                return Int64(allocated)
+            }
+            return Int64(st.st_blocks) * 512
         }
         guard isDirectory(url), let entries = files(under: url) else { return fileBytes(url) }
         return entries.reduce(0) { total, item in total + ((item as? URL).map(fileBytes) ?? 0) }

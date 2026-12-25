@@ -162,7 +162,7 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(client_actions, bridge.LOCAL_ACTIONS)
 
     def test_invalid_or_overlong_frame_ends_session_before_following_write(self):
-        for invalid in (b'{"bad":"\xff"}\n', b"x" * 65537 + b"\n", b'[]\n'):
+        for invalid in (b'{"bad":"\xff"}\n', b"x" * (bridge.MAX_REQUEST_BYTES + 1) + b"\n", b'[]\n'):
             with self.subTest(frame=invalid[:12]):
                 handshake = self.envelope("serve")
                 after = self.envelope("create_folder", name="must not run")
@@ -238,6 +238,38 @@ class BridgeTests(unittest.TestCase):
         store.new_attempt(doc["id"])
         self.assertEqual(self.once("list")["result"][0]["status"], "running")
         self.assertEqual(self.once("recover")["result"][0]["status"], "interrupted")
+
+    def test_protocol_buffer_reads_chunked_large_frame_and_rejects_over_limit(self):
+        payload = json.dumps({"action": "list", "padding": "a" * 120_000}).encode("utf-8") + b"\n"
+        offset = 0
+
+        def chunked_read(count):
+            nonlocal offset
+            end = min(len(payload), offset + min(count, 1024))
+            chunk = payload[offset:end]
+            offset = end
+            return chunk
+
+        buf = bridge.ProtocolBuffer(chunked_read)
+        line = buf.read_line(limit=bridge.MAX_REQUEST_BYTES, require_newline=True)
+        self.assertEqual(json.loads(line)["padding"], "a" * 120_000)
+        self.assertEqual(buf.read_line(limit=bridge.MAX_REQUEST_BYTES, require_newline=True), b"")
+
+        over_chunks = iter([b"x" * 50, b"x" * 50, b"\n"])
+        over = bridge.ProtocolBuffer(lambda _count: next(over_chunks, b""))
+        with self.assertRaises(bridge.AppError):
+            over.read_line(limit=64, require_newline=True)
+
+        missing_chunks = iter([b'{"ok":true}'])
+        missing_nl = bridge.ProtocolBuffer(lambda _count: next(missing_chunks, b""))
+        with self.assertRaises(bridge.AppError):
+            missing_nl.read_line(limit=128, require_newline=True)
+
+    def test_trim_glossary_cuts_at_line_boundary(self):
+        text = "alpha\t阿尔法\nbeta\t贝塔\ngamma\t伽马"
+        trimmed = bridge._trim_glossary(text, limit=len("alpha\t阿尔法\nbeta\t贝塔") + 2)
+        self.assertEqual(trimmed, "alpha\t阿尔法\nbeta\t贝塔")
+        self.assertEqual(bridge._trim_glossary("single-long-entry", limit=6), "")
 
     @unittest.skipIf(os.name == "nt", "Mac-specific protection")
     def test_existing_mac_library_is_rejected_without_reading(self):

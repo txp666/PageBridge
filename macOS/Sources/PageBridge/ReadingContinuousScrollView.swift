@@ -12,6 +12,7 @@ struct ReadingContinuousScrollView: NSViewRepresentable {
     let zoom: Double
     let synchronizesScrolling: Bool
     let synchronizer: ReadingScrollSynchronizer
+    var contentRevision: AnyHashable = 0
     let content: (Int, CGFloat) -> AnyView
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -34,8 +35,12 @@ struct ReadingContinuousScrollView: NSViewRepresentable {
         private var openedURL: URL?
         private var sizes: [CGSize] = []
         private var geometry: ReadingScrollLayout?
+        private struct HostToken: Equatable {
+            let scale: CGFloat
+            let contentRevision: AnyHashable
+        }
         private var hosts: [Int: NSHostingView<AnyView>] = [:]
-        private var hostScales: [Int: CGFloat] = [:]
+        private var hostTokens: [Int: HostToken] = [:]
         private var observer: NSObjectProtocol?
         private var applyingChange = false
         private var layingOut = false
@@ -43,6 +48,7 @@ struct ReadingContinuousScrollView: NSViewRepresentable {
         private var pendingAnchor: ReadingScrollAnchor?
         private var lastKnownAnchor: ReadingScrollAnchor?
         private var lastViewport: CGSize = .zero
+        private var lastZoom: Double = 0
         private var lastOrigin: CGPoint?
         private var lastNavigation: UUID?
         private var wasSynchronizing = false
@@ -85,15 +91,11 @@ struct ReadingContinuousScrollView: NSViewRepresentable {
             if openedURL != parent.url {
                 invalidatePageReport()
                 openedURL = parent.url
-                let pdf = PDFDocument(url: parent.url)
-                sizes = (0..<(pdf?.pageCount ?? 0)).compactMap { index in
-                    guard let page = pdf?.page(at: index) else { return nil }
-                    return StructuredReadingPageGeometry.displayedCropSize(of: page)
-                }
+                sizes = StructuredReadingPageGeometry.cachedPageSizes(for: parent.url)
                 hosts.values.forEach { $0.removeFromSuperview() }
-                hosts.removeAll(); hostScales.removeAll(); geometry = nil
+                hosts.removeAll(); hostTokens.removeAll(); geometry = nil
                 pendingAnchor = ReadingScrollAnchor(page: parent.page, fraction: 0)
-                lastKnownAnchor = nil; lastViewport = .zero
+                lastKnownAnchor = nil; lastViewport = .zero; lastZoom = 0
                 lastNavigation = parent.navigation.id; lastOrigin = nil
             }
             layoutPages()
@@ -114,6 +116,10 @@ struct ReadingContinuousScrollView: NSViewRepresentable {
         private func layoutPages() {
             guard !layingOut, let scroll, scroll.window != nil,
                   scroll.contentView.bounds.width > 60, scroll.contentView.bounds.height > 60, !sizes.isEmpty else { return }
+            if geometry != nil && pendingAnchor == nil && scroll.contentView.bounds.size == lastViewport && lastZoom == parent.zoom {
+                refreshVisiblePages()
+                return
+            }
             layingOut = true
             defer { layingOut = false }
             let anchor = pendingAnchor ?? lastKnownAnchor ?? visibleAnchor() ?? ReadingScrollAnchor(page: parent.page, fraction: 0)
@@ -130,6 +136,7 @@ struct ReadingContinuousScrollView: NSViewRepresentable {
                 if scroll.contentView.bounds.size == viewport { break }
             }
             lastViewport = scroll.contentView.bounds.size
+            lastZoom = parent.zoom
             if previous != geometry || pendingAnchor != nil { applyAnchor(anchor) }
             refreshVisiblePages()
         }
@@ -138,22 +145,23 @@ struct ReadingContinuousScrollView: NSViewRepresentable {
             guard let scroll, let geometry else { return }
             let visible = Set(geometry.visiblePages(in: scroll.contentView.bounds))
             for number in hosts.keys.filter({ !visible.contains($0) }) {
-                hosts.removeValue(forKey: number)?.removeFromSuperview(); hostScales[number] = nil
+                hosts.removeValue(forKey: number)?.removeFromSuperview(); hostTokens[number] = nil
             }
+            let token = HostToken(scale: geometry.scale, contentRevision: parent.contentRevision)
             for number in visible.sorted() {
                 let frame = geometry.pageFrames[number - 1]
                 if let host = hosts[number] {
                     host.frame = frame
-                    if hostScales[number] != geometry.scale {
+                    if hostTokens[number] != token {
                         host.rootView = parent.content(number, geometry.scale)
-                        hostScales[number] = geometry.scale
+                        hostTokens[number] = token
                     }
                 } else {
                     let host = NSHostingView(rootView: parent.content(number, geometry.scale))
                     host.frame = frame
                     host.autoresizingMask = []
                     documentView.addSubview(host)
-                    hosts[number] = host; hostScales[number] = geometry.scale
+                    hosts[number] = host; hostTokens[number] = token
                 }
             }
         }
