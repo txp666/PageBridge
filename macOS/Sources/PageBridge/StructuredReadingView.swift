@@ -78,6 +78,10 @@ struct StructuredReadingView: View {
             ReadingContinuousScrollView(url: document.originalURL, page: $pageNumber, navigation: navigation,
                 acceptsNavigation: acceptsNavigation, zoom: model.zoom,
                 synchronizesScrolling: synchronizesScrolling, synchronizer: synchronizer,
+                onZoomFactor: { factor in
+                    let next = min(3.0, max(0.5, (model.zoom * factor * 100).rounded() / 100))
+                    if abs(next - model.zoom) >= 0.01 { model.zoom = next }
+                },
                 contentRevision: PageContentRevision(
                     documentID: document.id,
                     readingPath: document.readingPath,
@@ -220,15 +224,21 @@ private struct StructuredReadingPageContent: View {
 
     private func pageCanvas(_ source: ReadingSourcePage, metadata: StructuredReadingPage?) -> some View {
         let placements = (metadata?.blocks ?? []).compactMap { block -> ReadingCanvasPlacement? in
-            guard var rect = StructuredReadingPageGeometry.rect(block.bbox, pageSize: source.size) else { return nil }
+            guard let sourceRect = StructuredReadingPageGeometry.rect(block.bbox, pageSize: source.size) else { return nil }
+            var rect = sourceRect
             let cell = source.backgroundImage != nil ? metadata?.cellLayouts?[block.id] : nil
             if let cell {
                 rect.origin.x = cell.left
                 rect.size.width = cell.right - cell.left
-            } else if source.backgroundImage != nil, let right = metadata?.layoutRightEdges?[block.id] {
-                rect.size.width = max(rect.width, min(right, source.size.width) - rect.minX)
+            } else if source.backgroundImage != nil {
+                if let right = metadata?.layoutRightEdges?[block.id] {
+                    rect.size.width = max(rect.width, min(right, source.size.width) - rect.minX)
+                }
+                if let bottom = source.bottomEdges[block.id] {
+                    rect.size.height = max(rect.height, min(bottom, source.size.height) - rect.minY)
+                }
             }
-            return ReadingCanvasPlacement(block: block, rect: rect,
+            return ReadingCanvasPlacement(block: block, rect: rect, sourceRect: sourceRect,
                 preferredFontSize: source.fontSizes[block.id] ?? block.estimatedFontSize ?? (block.kind == "heading" ? 18 : 12),
                 alignment: cell?.alignment)
         }
@@ -346,7 +356,7 @@ private struct StructuredReadingBlockDetails: View {
             if editing {
                 VStack(alignment: .leading, spacing: 8) {
                     if block.inlineMath?.isEmpty == false {
-                        Text("保留原有的行内公式占位符（[[PBM_...]]）不变，保存后自动恢复公式图像。")
+                        Text("保留原有的行内公式占位符（[[PBM_...]]）不变，保存后自动恢复公式排版。")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     TextEditor(text: $draftText)

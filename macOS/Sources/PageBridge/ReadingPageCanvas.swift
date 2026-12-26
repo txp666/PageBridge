@@ -5,9 +5,18 @@ import PageBridgeCore
 struct ReadingCanvasPlacement: Equatable, Identifiable {
     let block: StructuredReadingBlock
     let rect: CGRect
+    let sourceRect: CGRect
     let preferredFontSize: CGFloat
     var alignment: StructuredReadingCellLayout.Alignment?
     var id: String { block.id }
+    init(block: StructuredReadingBlock, rect: CGRect, sourceRect: CGRect? = nil, preferredFontSize: CGFloat,
+         alignment: StructuredReadingCellLayout.Alignment? = nil) {
+        self.block = block
+        self.rect = rect
+        self.sourceRect = sourceRect ?? rect
+        self.preferredFontSize = preferredFontSize
+        self.alignment = alignment
+    }
     var overlaysTranslation: Bool {
         ["text", "heading", "list"].contains(block.kind) && block.status == "translated"
             && block.translatedText?.isEmpty == false
@@ -84,16 +93,19 @@ final class ReadingPageCanvasView: NSView {
         }.map { placement in
             let block = placement.block
             let crops = mathCrops[block.id] ?? StructuredReadingMathImages.crops(for: block, image: image, pageSize: pageSize)
-            let template = crops.count == block.inlineMath?.count ? block.translatedTemplate : nil
+            let formulas = block.inlineMath ?? []
+            let template = !formulas.isEmpty ? block.translatedTemplate : nil
             let minimumFont: CGFloat = block.sourceType == "table_cell" ? 6.5 : 8
             let text = block.translatedText ?? ""
-            let cacheKey = "\(cacheScope)|\(block.id)|\(text.hashValue)|\(template?.hashValue ?? 0)|\(Int((placement.rect.width * 10).rounded()))|\(Int((placement.rect.height * 10).rounded()))|\(Int((placement.preferredFontSize * 10).rounded()))|\(placement.alignment?.rawValue ?? "")|\(block.sourceBold.map { $0 ? 1 : 0 } ?? -1)|\(crops.count)"
+            let latexSig = formulas.compactMap(\.latex).joined(separator: "|").hashValue
+            let cacheKey = "v2|\(cacheScope)|\(block.id)|\(text.hashValue)|\(template?.hashValue ?? 0)|\(latexSig)|\(Int((placement.rect.width * 10).rounded()))|\(Int((placement.rect.height * 10).rounded()))|\(Int((placement.preferredFontSize * 10).rounded()))|\(placement.alignment?.rawValue ?? "")|\(block.sourceBold.map { $0 ? 1 : 0 } ?? -1)|\(crops.count)"
             return (placement.id, StructuredReadingTextLayout.cachedFit(cacheKey: cacheKey, text: text, in: placement.rect.size,
                 preferredFontSize: placement.preferredFontSize, heading: placement.block.kind == "heading",
                 backgroundColor: block.backgroundColor, foregroundColor: block.foregroundColor,
-                template: template,
+                template: template, formulas: formulas,
                 inlineImages: crops, minimumFontSize: minimumFont,
-                firstLineIndent: block.firstLineIndent ?? 0, sourceBold: block.sourceBold, alignment: placement.alignment))
+                firstLineIndent: block.firstLineIndent ?? 0, sourceBold: block.sourceBold, alignment: placement.alignment,
+                sourceTextLength: block.sourceText.count, sourceType: block.sourceType))
         })
         needsDisplay = true
     }
@@ -160,11 +172,22 @@ final class ReadingPageCanvasView: NSView {
         }
         for placement in placements {
             if layouts[placement.id]?.overflows == true {
-                drawIndicator(in: placement.rect, color: .systemBlue, symbol: "+")
+                drawOverflowAccent(in: placement.sourceRect)
             } else if placement.block.status == "source_fallback" {
-                drawIndicator(in: placement.rect, color: .systemOrange, symbol: "!")
+                drawIndicator(in: placement.sourceRect, color: .systemOrange, symbol: "!")
             }
         }
+    }
+
+    private func drawOverflowAccent(in rect: CGRect) {
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSColor.systemBlue.withAlphaComponent(0.28).setStroke()
+        let line = NSBezierPath()
+        line.lineWidth = 0.75
+        line.move(to: NSPoint(x: rect.minX, y: rect.maxY - 0.4))
+        line.line(to: NSPoint(x: rect.maxX, y: rect.maxY - 0.4))
+        line.stroke()
     }
 
     private func drawIndicator(in rect: CGRect, color: NSColor, symbol: String) {

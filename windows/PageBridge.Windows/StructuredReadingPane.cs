@@ -15,6 +15,7 @@ internal sealed partial class StructuredReadingPane
     private readonly BackendClient backend;
     private readonly ContinuousPdfPane pages;
     private readonly Dictionary<int, JsonNode> metadata = [];
+    private readonly Dictionary<int, int> pageOverflowCounts = [];
     private string identity = "", documentId = "";
     private int generation;
     internal Grid View { get; } = new();
@@ -26,6 +27,7 @@ internal sealed partial class StructuredReadingPane
     internal event Action? PageMetadataChanged;
     internal event Action? Activated;
     internal event Action<string>? PreviewError;
+    internal event Action<int>? ZoomWheelRequested;
     internal event Action<int, JsonArray?>? LocateRequested;
     internal event Func<string, Task>? RetryRequested;
     internal event Func<int, Task>? RetryPageRequested;
@@ -48,11 +50,12 @@ internal sealed partial class StructuredReadingPane
         pages.PositionChanged += _ => PositionChanged?.Invoke();
         pages.Activated += _ => Activated?.Invoke();
         pages.PreviewError += message => PreviewError?.Invoke(message);
+        pages.ZoomWheelRequested += delta => ZoomWheelRequested?.Invoke(delta);
     }
 
     internal void Clear()
     {
-        generation++; identity = documentId = ""; RetryableBlockIds = []; RetryablePages = []; metadata.Clear(); pages.Clear();
+        generation++; identity = documentId = ""; RetryableBlockIds = []; RetryablePages = []; metadata.Clear(); pageOverflowCounts.Clear(); pages.Clear();
         PageMetadataChanged?.Invoke();
     }
     internal void SetZoom(double value) => pages.SetZoom(value);
@@ -80,6 +83,7 @@ internal sealed partial class StructuredReadingPane
             generation++;
             identity = key;
             metadata.Clear();
+            pageOverflowCounts.Clear();
             PageMetadataChanged?.Invoke();
             pages.InvalidateOverlays();
             return;
@@ -132,6 +136,7 @@ internal sealed partial class StructuredReadingPane
             overlay.Children.Add(new Image { Source = background, Width = pageWidth,
                 Height = pageHeight, Stretch = Stretch.Fill, IsHitTestVisible = false });
         }
+        int overflowCount = 0;
         void AddRegions(bool sourceRegions)
         {
             foreach (var block in blocks)
@@ -139,13 +144,19 @@ internal sealed partial class StructuredReadingPane
                 if (block?["bbox"] is not JsonArray { Count: 4 } bbox || IsSourceRegion(Text(block, "kind")) != sourceRegions) continue;
                 string id = Text(block, "id");
                 bool unmaskedEdit = hasBackground && positioned is not null && !positioned.Contains(id) && block["editedByUser"]?.GetValue<bool>() == true;
-                AddBlock(overlay, block, bbox, current, pageNumber, pageWidth, pageHeight, source,
+                if (AddBlock(overlay, block, bbox, current, pageNumber, pageWidth, pageHeight, source,
                     hasBackground, positioned is null || (hasBackground && positioned.Contains(id)), unmaskedEdit,
-                    result["layoutRightEdges"]?[id]?.GetValue<double>(), result["cellLayouts"]?[id]);
+                    result["layoutRightEdges"]?[id]?.GetValue<double>(),
+                    result["layoutBottomEdges"]?[id]?.GetValue<double>(),
+                    result["cellLayouts"]?[id]))
+                    overflowCount++;
             }
         }
         if (hasBackground) AddRegions(true);
         AddRegions(false);
+        int previousOverflow = pageOverflowCounts.GetValueOrDefault(pageNumber, 0);
+        pageOverflowCounts[pageNumber] = overflowCount;
+        if (previousOverflow != overflowCount) PageMetadataChanged?.Invoke();
         // This trusted local image contains original pixels only on PDF strokes.
         if (!hasBackground && Text(result, "decorationsImage") is { Length: > 0 } path)
             overlay.Children.Add(new Image { Source = new BitmapImage(new Uri(path)), Width = pageWidth, Height = pageHeight, Stretch = Stretch.Fill, IsHitTestVisible = false });
@@ -176,12 +187,18 @@ internal sealed partial class StructuredReadingPane
             if (!metadata.TryGetValue(CurrentPage - 1, out var result)) return null;
             string message = PageMessage(result);
             int count = UnlocatedBlocks(result).Length;
-            if (message.Length == 0 && count == 0) return null;
+            int overflows = pageOverflowCounts.GetValueOrDefault(CurrentPage - 1, 0);
+            if (message.Length == 0 && count == 0 && overflows == 0) return null;
             string label = Text(result, "page_status") is "not_selected" or "source_fallback" ? "原文保留" : message.Length > 0 ? "页面提示" : "";
             if (count > 0)
             {
                 label += (label.Length > 0 ? " · " : "") + $"未定位 {count} 段";
                 message += (message.Length > 0 ? "\n" : "") + $"有 {count} 个未定位段落，点击查看完整译文与原文。";
+            }
+            if (overflows > 0)
+            {
+                label += (label.Length > 0 ? " · " : "") + $"超出 {overflows} 段";
+                message += (message.Length > 0 ? "\n" : "") + $"有 {overflows} 处译文超出原框，点击对应段落可在弹窗查看完整译文。";
             }
             return (label, $"第 {CurrentPage} 页：{message}");
         }
@@ -210,19 +227,24 @@ internal sealed partial class StructuredReadingPane
         return flyout;
     }
 
-    private void AddBlock(Canvas overlay, JsonNode block, JsonArray bbox, int current, int pageNumber, double pageWidth, double pageHeight,
-        ImageSource source, bool hasBackground, bool positioned, bool unmaskedEdit, double? layoutRight, JsonNode? cellLayout)
+    private bool AddBlock(Canvas overlay, JsonNode block, JsonArray bbox, int current, int pageNumber, double pageWidth, double pageHeight,
+        ImageSource source, bool hasBackground, bool positioned, bool unmaskedEdit, double? layoutRight, double? layoutBottom, JsonNode? cellLayout)
     {
-        double x = bbox[0]!.GetValue<double>(), y = bbox[1]!.GetValue<double>();
-        double width = Math.Min(pageWidth, bbox[2]!.GetValue<double>()) - x, height = Math.Min(pageHeight, bbox[3]!.GetValue<double>()) - y;
-        if (width <= 0 || height <= 0) return;
+        double origX = bbox[0]!.GetValue<double>(), y = bbox[1]!.GetValue<double>();
+        double origWidth = Math.Min(pageWidth, bbox[2]!.GetValue<double>()) - origX;
+        double origHeight = Math.Min(pageHeight, bbox[3]!.GetValue<double>()) - y;
+        if (origWidth <= 0 || origHeight <= 0) return false;
+        double x = origX, width = origWidth, height = origHeight;
         if (hasBackground && positioned && cellLayout is not null)
         {
             x = cellLayout["left"]!.GetValue<double>();
             width = cellLayout["right"]!.GetValue<double>() - x;
         }
-        else if (hasBackground && positioned && layoutRight is double right)
-            width = Math.Max(width, Math.Min(right, pageWidth) - x);
+        else if (hasBackground && positioned)
+        {
+            if (layoutRight is double right) width = Math.Max(width, Math.Min(right, pageWidth) - x);
+            if (layoutBottom is double bottom) height = Math.Max(height, Math.Min(bottom, pageHeight) - y);
+        }
         string kind = Text(block, "kind"), status = Text(block, "status"), translated = Text(block, "translatedText");
         var area = new Grid { Width = width, Height = height, Background = new SolidColorBrush(Colors.Transparent), Clip = new RectangleGeometry { Rect = new Rect(0, 0, width, height) } };
         bool overflow = false;
@@ -242,15 +264,53 @@ internal sealed partial class StructuredReadingPane
             overflow = translatedContent.Overflow;
             area.Children.Add(translatedContent.Content);
         }
-        if (overflow || status == "source_fallback")
+        Border? hoverBorder = null;
+        if (overflow)
         {
-            var badge = new Border { Background = new SolidColorBrush(Colors.DarkOrange), HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom,
-                MaxWidth = width, MaxHeight = height, Child = new TextBlock { Text = overflow ? " … " : " ! ", FontSize = 9, Foreground = new SolidColorBrush(Colors.White) } };
+            // Never paint an opaque orange square floating in blank paper: inline
+            // ellipsis already marks truncation, and hover reveals the exact region.
+            hoverBorder = new Border
+            {
+                BorderThickness = new Thickness(0.75),
+                BorderBrush = new SolidColorBrush(global::Windows.UI.Color.FromArgb(0, 10, 132, 255)),
+                CornerRadius = new CornerRadius(1.5),
+                IsHitTestVisible = false
+            };
+            area.Children.Add(hoverBorder);
+        }
+        if (status == "source_fallback")
+        {
+            double pillSize = Math.Clamp(origHeight * 0.65, 6, 9);
+            var badge = new Border
+            {
+                Background = new SolidColorBrush(global::Windows.UI.Color.FromArgb(220, 217, 119, 6)),
+                CornerRadius = new CornerRadius(2),
+                Width = pillSize,
+                Height = pillSize,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Bottom,
+                Margin = new Thickness(Math.Max(0, origWidth - pillSize), 0, 0, 0),
+                IsHitTestVisible = false,
+                Child = new TextBlock
+                {
+                    Text = "!",
+                    FontSize = Math.Max(5, pillSize * 0.72),
+                    FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Foreground = new SolidColorBrush(Colors.White)
+                }
+            };
             area.Children.Add(badge);
         }
         var target = new Button { Content = area, Width = width, Height = height, MinWidth = 0, MinHeight = 0, Padding = new Thickness(0), BorderThickness = new Thickness(0),
             CornerRadius = new CornerRadius(0), Background = new SolidColorBrush(Colors.Transparent), HorizontalContentAlignment = HorizontalAlignment.Stretch, VerticalContentAlignment = VerticalAlignment.Stretch,
             Clip = new RectangleGeometry { Rect = new Rect(0, 0, width, height) } };
+        if (hoverBorder is not null)
+        {
+            target.PointerEntered += (_, _) => hoverBorder.BorderBrush = new SolidColorBrush(global::Windows.UI.Color.FromArgb(135, 10, 132, 255));
+            target.PointerExited += (_, _) => hoverBorder.BorderBrush = new SolidColorBrush(global::Windows.UI.Color.FromArgb(0, 10, 132, 255));
+        }
         string hint = overflow ? "此段译文超出原区域，点击查看全文" : status == "source_fallback" ? "此段未译，点击查看原因或重试" : "点击查看译文与原文";
         AutomationProperties.SetName(target, KindLabel(kind) + "：" + hint); ToolTipService.SetToolTip(target, hint);
         AutomationProperties.SetAutomationId(target, "ReadingBlock-" + Text(block, "id"));
@@ -262,6 +322,7 @@ internal sealed partial class StructuredReadingPane
         };
         target.Flyout = flyout;
         Canvas.SetLeft(target, x); Canvas.SetTop(target, y); overlay.Children.Add(target);
+        return overflow;
     }
 
     private static bool FitContent(FrameworkElement text, double width, double height, double initial, Action<double> setSize, double minimum)
@@ -332,15 +393,16 @@ internal sealed partial class StructuredReadingPane
         if (status == "translated" && !returnedSource && !string.IsNullOrWhiteSpace(translated))
         {
             details.Children.Add(new TextBlock { Text = "完整译文", FontSize = 12 });
+            string displayTranslated = FormatBlockDisplayText(block, translated);
             double indent = block["firstLineIndent"]?.GetValue<double>() ?? 0;
             if (indent > 0)
             {
                 var prose = new RichTextBlock { FontSize = 15, LineHeight = 22.5, TextIndent = indent * 15 / ReferenceFontSize(block),
                     TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
-                AppendParagraphText(prose, AddParagraph(prose), translated);
+                AppendParagraphText(prose, AddParagraph(prose), displayTranslated);
                 details.Children.Add(prose);
             }
-            else details.Children.Add(Prose(translated));
+            else details.Children.Add(Prose(displayTranslated));
         }
         if (source.Length > 0)
         {
@@ -381,7 +443,7 @@ internal sealed partial class StructuredReadingPane
             var editorPanel = new StackPanel { Spacing = 8, Visibility = Visibility.Collapsed };
             bool hasInlineMath = block["inlineMath"] is JsonArray { Count: > 0 };
             if (hasInlineMath)
-                editorPanel.Children.Add(Prose("保留原有的行内公式占位符（[[PBM_...]]）不变，保存后自动恢复公式图像。", 12));
+                editorPanel.Children.Add(Prose("保留原有的行内公式占位符（[[PBM_...]]）不变，保存后自动恢复公式排版。", 12));
             string initialEdit = hasInlineMath
                 ? (Text(block, "translatedTemplate") is { Length: > 0 } tmpl ? tmpl : Text(block, "sourceTemplate") is { Length: > 0 } srcTmpl ? srcTmpl : source)
                 : (translated.Length > 0 ? translated : source);

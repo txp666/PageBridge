@@ -187,6 +187,12 @@ public struct StructuredReadingDocument: Codable, Sendable, Equatable {
                     throw BridgeError.message("阅读稿的译文行宽无效。")
                 }
             }
+            if let bottoms = page.layoutBottomEdges {
+                guard Set(bottoms.keys).isSubset(of: Set(page.backgroundBlocks ?? [])),
+                      bottoms.values.allSatisfy({ $0.isFinite && $0 > 0 && $0 <= page.height }) else {
+                    throw BridgeError.message("阅读稿的译文行高范围无效。")
+                }
+            }
             if let cells = page.cellLayouts {
                 let allowed = Set(page.blocks.filter { $0.sourceType == "table_cell" }.map(\.id))
                     .intersection(page.backgroundBlocks ?? [])
@@ -265,6 +271,7 @@ public struct StructuredReadingPage: Codable, Sendable, Equatable, Identifiable 
     public var backgroundSHA256: String?
     public var backgroundBlocks: [String]?
     public var layoutRightEdges: [String: Double]?
+    public var layoutBottomEdges: [String: Double]?
     public var cellLayouts: [String: StructuredReadingCellLayout]?
     public var backgroundFillBlocks: [String]?
     public var id: Int { pageNumber }
@@ -324,6 +331,12 @@ public struct StructuredReadingBlock: Codable, Sendable, Equatable, Identifiable
 public struct StructuredReadingInlineMath: Codable, Sendable, Equatable {
     public var token: String
     public var bbox: [Double]
+    public var latex: String?
+    public init(token: String, bbox: [Double], latex: String? = nil) {
+        self.token = token
+        self.bbox = bbox
+        self.latex = latex
+    }
 }
 
 public struct StructuredReadingDecoration: Codable, Sendable, Equatable {

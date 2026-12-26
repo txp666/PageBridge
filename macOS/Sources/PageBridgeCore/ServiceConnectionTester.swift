@@ -5,7 +5,7 @@ public enum ServiceConnectionTester {
     public static var userAgent: String {
         let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolved = (version?.isEmpty == false) ? version! : "0.8.0"
+        let resolved = (version?.isEmpty == false) ? version! : "0.8.1"
         return "PageBridge/\(resolved) (macOS)"
     }
 

@@ -31,13 +31,14 @@ internal sealed partial class ContinuousPdfPane
     private readonly BackendClient backend;
     private readonly bool allowSelection;
     private readonly StackPanel stack = new() { Spacing = 16, HorizontalAlignment = HorizontalAlignment.Center };
+    private readonly Grid contentHost;
     private readonly List<PageSize> sizes = [];
     private readonly List<PageView> views = [];
     private readonly Dictionary<(int Page, int Width), string> cache = [];
     private readonly HashSet<(int Page, int Width)> failed = [];
     private double[] offsets = [], pageHeights = [];
     private string documentId = "", identity = "";
-    private int generation;
+    private int generation, zoomDebounceGeneration;
     private bool pumping, arranging, active = true;
     private double zoom = 1, paperWidth = 500;
     private Anchor? pending;
@@ -46,6 +47,7 @@ internal sealed partial class ContinuousPdfPane
     internal event Action<ContinuousPdfPane>? PositionChanged;
     internal event Action<ContinuousPdfPane>? Activated;
     internal event Action<string>? PreviewError;
+    internal event Action<int>? ZoomWheelRequested;
     internal Func<int, double, double, ImageSource, Task<UIElement?>>? PageOverlayRequested;
     internal Anchor Position
     {
@@ -61,7 +63,10 @@ internal sealed partial class ContinuousPdfPane
     {
         this.backend = backend;
         this.allowSelection = allowSelection;
-        Scroll = new ScrollViewer { Content = stack, Padding = new Thickness(16), HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollMode = ScrollMode.Enabled, VerticalScrollMode = ScrollMode.Enabled, HorizontalContentAlignment = HorizontalAlignment.Center };
+        contentHost = new Grid { Background = new SolidColorBrush(Colors.Transparent), HorizontalAlignment = HorizontalAlignment.Stretch };
+        contentHost.Children.Add(stack);
+        contentHost.PointerWheelChanged += OnContentPointerWheelChanged;
+        Scroll = new ScrollViewer { Content = contentHost, Padding = new Thickness(16), HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollMode = ScrollMode.Enabled, VerticalScrollMode = ScrollMode.Enabled, HorizontalContentAlignment = HorizontalAlignment.Stretch, ZoomMode = ZoomMode.Disabled };
         Scroll.SizeChanged += (_, _) => ArrangePages();
         Scroll.ViewChanged += (_, _) => { if (!arranging) { PositionChanged?.Invoke(this); RefreshVisible(); } };
         Scroll.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler((_, _) => Activated?.Invoke(this)), true);
@@ -70,6 +75,16 @@ internal sealed partial class ContinuousPdfPane
         Scroll.Loaded += (_, _) => { ArrangePages(); RefreshVisible(); };
         Scroll.IsTabStop = true;
         if (allowSelection) AttachSelectionKeyboard();
+    }
+
+    private void OnContentPointerWheelChanged(object sender, PointerRoutedEventArgs e)
+    {
+        if ((e.KeyModifiers & global::Windows.System.VirtualKeyModifiers.Control) == 0) return;
+        var props = e.GetCurrentPoint(Scroll).Properties;
+        if (props.IsHorizontalMouseWheel || props.MouseWheelDelta == 0) return;
+        e.Handled = true;
+        Activated?.Invoke(this);
+        ZoomWheelRequested?.Invoke(props.MouseWheelDelta);
     }
 
     internal async Task BindAsync(string id, string key, int page)
@@ -111,7 +126,21 @@ internal sealed partial class ContinuousPdfPane
         RefreshVisible();
     }
     internal void SetActive(bool value) { active = value; if (active) { failed.Clear(); ArrangePages(); RefreshVisible(); } }
-    internal void SetZoom(double value) { if (Math.Abs(zoom - value) < .001) return; zoom = value; ArrangePages(); }
+    internal void SetZoom(double value)
+    {
+        if (Math.Abs(zoom - value) < .001) return;
+        zoom = value;
+        ArrangePages(deferRasterRefresh: true);
+        int token = ++zoomDebounceGeneration;
+        int current = generation;
+        _ = Task.Delay(110).ContinueWith(_ =>
+        {
+            Scroll.DispatcherQueue?.TryEnqueue(() =>
+            {
+                if (token == zoomDebounceGeneration && current == generation) RefreshVisible();
+            });
+        }, TaskScheduler.Default);
+    }
     internal void Jump(int page) { failed.Clear(); MoveTo(new Anchor(Math.Max(0, page - 1), 0)); }
     internal void MoveTo(Anchor anchor)
     {
@@ -120,7 +149,7 @@ internal sealed partial class ContinuousPdfPane
         if (Math.Abs(Scroll.VerticalOffset - target) > 1) Scroll.ChangeView(null, target, null, true);
         RefreshVisible();
     }
-    private void ArrangePages()
+    private void ArrangePages(bool deferRasterRefresh = false)
     {
         if (arranging || views.Count == 0 || Scroll.ActualWidth <= 40) return;
         var anchor = pending ?? Position;
@@ -153,7 +182,7 @@ internal sealed partial class ContinuousPdfPane
             }
         }
         finally { arranging = false; }
-        RefreshVisible();
+        if (!deferRasterRefresh) RefreshVisible();
     }
     private (int First, int Last) VisibleRange()
     {
@@ -163,7 +192,7 @@ internal sealed partial class ContinuousPdfPane
         int last = first; while (last + 1 < views.Count && offsets[last + 1] < bottom) last++;
         return (Math.Max(0, first - 1), Math.Min(views.Count - 1, last + 1));
     }
-    private int RenderWidth => Math.Clamp((int)Math.Ceiling(paperWidth * (Scroll.XamlRoot?.RasterizationScale ?? 1)), 140, 1800);
+    private int RenderWidth => Math.Clamp((int)Math.Ceiling(paperWidth * (Scroll.XamlRoot?.RasterizationScale ?? 1)), 140, 2800);
     private void RefreshVisible()
     {
         var range = VisibleRange();
@@ -203,15 +232,27 @@ internal sealed partial class ContinuousPdfPane
                     if (index < range.First || index > range.Last) continue;
                     if (!active || width != RenderWidth) continue;
                     var bitmap = new BitmapImage();
-                    bitmap.ImageOpened += (_, _) => { if (current == generation && ReferenceEquals(view.Image.Source, bitmap)) view.Placeholder.Visibility = Visibility.Collapsed; };
-                    bitmap.ImageFailed += (_, _) =>
+                    try
                     {
-                        if (current != generation || !ReferenceEquals(view.Image.Source, bitmap)) return;
+                        var file = await global::Windows.Storage.StorageFile.GetFileFromPathAsync(path);
+                        using var stream = await file.OpenReadAsync();
+                        await bitmap.SetSourceAsync(stream);
+                        if (bitmap.PixelWidth <= 0 || bitmap.PixelHeight <= 0)
+                            throw new InvalidOperationException("预览图片为空。");
+                    }
+                    catch
+                    {
+                        if (current != generation) continue;
                         cache.Remove(key); failed.Add(key); view.RenderWidth = 0; view.Image.Source = null;
                         view.Placeholder.Text = $"第 {index + 1} 页 · 请重新定位此页以重试"; view.Placeholder.Visibility = Visibility.Visible;
-                    };
-                    view.Placeholder.Visibility = Visibility.Visible; view.Image.Source = bitmap; view.RenderWidth = width;
-                    bitmap.UriSource = new Uri(path);
+                        continue;
+                    }
+                    if (current != generation) continue;
+                    range = VisibleRange();
+                    if (index < range.First || index > range.Last) continue;
+                    if (!active || width != RenderWidth) continue;
+                    view.Image.Source = bitmap; view.RenderWidth = width;
+                    view.Placeholder.Visibility = Visibility.Collapsed;
                     if (PageOverlayRequested is not null)
                     {
                         var overlay = await PageOverlayRequested(index, sizes[index].Width, sizes[index].Height, bitmap);

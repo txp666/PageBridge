@@ -136,6 +136,59 @@ def line_right_edges(page, background):
     return result
 
 
+def block_bottom_edges(page, background, right_edges=None):
+    """Measure verified clear vertical slack below positioned blocks without crossing peers or rules."""
+    positioned = set(page.get("backgroundBlocks", ()))
+    if not positioned:
+        return {}
+    boxes = [(b, box) for b in page["blocks"] if (box := source_rect(b.get("bbox"))) is not None]
+    sx, sy = background.width / page["width"], background.height / page["height"]
+    right_map = right_edges or {}
+    result = {}
+    for block, box in boxes:
+        bid = block["id"]
+        if (bid not in positioned or block.get("kind") not in ("heading", "text", "list")
+                or block.get("sourceType") == "table_cell"):
+            continue
+        x0 = box.x0
+        x1 = max(box.x1, min(page["width"], right_map.get(bid, box.x1)))
+        font_sz = estimated_font_size(block) or 10.0
+        limit = min(page["height"] - 6.0, box.y1 + min(box.height * 0.45, 2.4 * font_sz))
+        if limit <= box.y1 + 0.5:
+            continue
+        gap = max(2.5, 0.35 * font_sz)
+        for other, r in boxes:
+            if other is block:
+                continue
+            if r.x1 > x0 - 2.0 and r.x0 < x1 + 2.0 and r.y0 >= box.y1 - 0.5:
+                limit = min(limit, r.y0 - gap)
+        if limit <= box.y1 + 0.5:
+            continue
+        left = max(0, math.floor(x0 * sx))
+        right = min(background.width, math.ceil(x1 * sx))
+        start = max(0, math.floor(box.y1 * sy) - 1)
+        stop = min(background.height, math.floor(limit * sy))
+        if left >= right or start >= stop:
+            continue
+
+        def clear(end):
+            return _uniform(background, left, start, right, end)
+
+        if not clear(stop):
+            lo, hi = start, stop
+            while hi - lo > 1:
+                mid = (lo + hi) // 2
+                if clear(mid):
+                    lo = mid
+                else:
+                    hi = mid
+            stop = lo
+        measured = min(limit, stop / sy)
+        if measured > box.y1 + 0.5:
+            result[bid] = measured
+    return result
+
+
 def saved_layouts(page, source, reading_path=None):
     """Read stored plans or measure missing ones for an immutable older draft."""
     from reading_tables import table_cells
@@ -154,3 +207,16 @@ def saved_layouts(page, source, reading_path=None):
     if cells is None:
         cells = cell_layouts(page, pixmap, table_cells(source, page["blocks"]))
     return edges, cells
+
+
+def saved_bottom_edges(page, reading_path=None, right_edges=None):
+    """Return persisted layoutBottomEdges or derive them from the cleared background PNG."""
+    bottoms = page.get("layoutBottomEdges")
+    if bottoms is not None or not page.get("backgroundBlocks"):
+        return bottoms or {}
+    data = read_background(reading_path, page)
+    if data is None:
+        return {}
+    pixmap = pymupdf.Pixmap(data)
+    edges = right_edges if right_edges is not None else page.get("layoutRightEdges")
+    return block_bottom_edges(page, pixmap, edges)

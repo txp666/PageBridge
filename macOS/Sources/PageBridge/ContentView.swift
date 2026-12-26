@@ -306,7 +306,11 @@ struct ContentView: View {
                           synchronizesScrolling: model.syncScrolling && effectiveMode(document) == .dual,
                           synchronizer: scrollSynchronizer,
                           searchHighlights: model.searchPresented ? model.pdfHighlightRanges : [:],
-                          workspace: workspace, documentID: document.id)
+                          workspace: workspace, documentID: document.id,
+                          onZoomFactor: { factor in
+                              let next = min(3.0, max(0.5, (model.zoom * factor * 100).rounded() / 100))
+                              if abs(next - model.zoom) >= 0.01 { model.zoom = next }
+                          })
         }
     }
 

@@ -37,11 +37,12 @@ struct ReadingMathText: NSViewRepresentable {
 
     private func fittedText(width: CGFloat) -> StructuredReadingTextLayout {
         let crops = image.map { StructuredReadingMathImages.crops(for: block, image: $0, pageSize: pageSize) } ?? [:]
-        let template = useSourceText ? block.sourceTemplate : block.translatedTemplate
+        let formulas = block.inlineMath ?? []
+        let template = !formulas.isEmpty ? (useSourceText ? block.sourceTemplate : block.translatedTemplate) : nil
         return StructuredReadingTextLayout.fit(text: useSourceText ? block.sourceText : (block.translatedText ?? block.sourceText),
             in: CGSize(width: width, height: .greatestFiniteMagnitude), preferredFontSize: displayFontSize, heading: false,
-            template: crops.count == block.inlineMath?.count ? template : nil,
+            template: template, formulas: formulas,
             inlineImages: crops, referenceFontSize: preferredFontSize, firstLineIndent: useSourceText ? 0 : (block.firstLineIndent ?? 0),
-            sourceBold: block.sourceBold)
+            sourceBold: block.sourceBold, sourceTextLength: block.sourceText.count, sourceType: block.sourceType)
     }
 }

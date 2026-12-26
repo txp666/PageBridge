@@ -20,7 +20,8 @@ from datetime import datetime, timezone
 
 import pymupdf
 from reading_assets import background_path, read_background, read_background_file, valid_background_digest, valid_png_header
-from reading_layout import estimated_font_size, saved_layouts
+from reading_formulas import parse_linear_math
+from reading_layout import estimated_font_size, saved_bottom_edges, saved_layouts
 
 from .core import AppError, _SHA256_CACHE, _inside, _unredirected, atomic_file, atomic_json, sha256, verified_sha256
 
@@ -100,6 +101,12 @@ def read_artifact(path, document):
                 if (not isinstance(edges, dict) or not set(edges).issubset(page.get("backgroundBlocks", []))
                         or any(type(v) not in (int, float) or not math.isfinite(v) or not 0 < v <= page["width"]
                                for v in edges.values())):
+                    raise ValueError()
+            if "layoutBottomEdges" in page:
+                bottoms = page["layoutBottomEdges"]
+                if (not isinstance(bottoms, dict) or not set(bottoms).issubset(page.get("backgroundBlocks", []))
+                        or any(type(v) not in (int, float) or not math.isfinite(v) or not 0 < v <= page["height"]
+                               for v in bottoms.values())):
                     raise ValueError()
             if "cellLayouts" in page:
                 cells = page["cellLayouts"]
@@ -480,7 +487,9 @@ def page_result_for_doc(root, doc, request, lock_fn=None):
         source = pdf[number]
         rect = source.rect
         _add_source_font_sizes(source, blocks)
+        _enrich_inline_math(root_stub, doc, number, source, blocks)
         edges, cells = saved_layouts(selected, source, doc["reading_path"]) if selected else ({}, {})
+        bottoms = saved_bottom_edges(selected, doc["reading_path"], edges) if selected else {}
     if needs_persist:
         try:
             persist_legacy_layouts(root, doc, lock_fn)
@@ -498,7 +507,7 @@ def page_result_for_doc(root, doc, request, lock_fn=None):
                 decorations=(selected.get("decorations", []) if selected else []) if include_decorations else [],
                 decorationsImage=decoration_image, decorations_error=decoration_error,
                 backgroundImage=background_image, backgroundBlocks=selected.get("backgroundBlocks") if selected else None,
-                layoutRightEdges=edges, cellLayouts=cells,
+                layoutRightEdges=edges, layoutBottomEdges=bottoms, cellLayouts=cells,
                 status=artifact["status"], page_status=selected.get("status", "completed") if selected else "not_selected",
                 error=selected.get("error") if selected else None, blocks=blocks,
                 retryable_block_ids=retryable_block_ids,
@@ -508,6 +517,55 @@ def page_result_for_doc(root, doc, request, lock_fn=None):
 
 def page_result(store, request):
     return page_result_for_doc(store.root, store.get(request["document_id"]), request)
+
+
+def _enrich_inline_math(store, document, page_number, source, blocks):
+    """Attach derived linear-math segments or cached 288-DPI crops for complex 2D math."""
+    area = pymupdf.Rect(0, 0, source.rect.width, source.rect.height)
+    origin = source.rect.tl
+    for block in blocks:
+        formulas = block.get("inlineMath")
+        if not isinstance(formulas, list) or not formulas:
+            continue
+        for formula in formulas:
+            if not isinstance(formula, dict):
+                continue
+            formula.pop("segments", None)
+            formula.pop("cropPath", None)
+            formula.pop("cropWidth", None)
+            formula.pop("cropHeight", None)
+            latex = formula.get("latex", "")
+            segments = parse_linear_math(latex) if isinstance(latex, str) else None
+            if segments:
+                formula["segments"] = segments
+                continue
+            bbox = formula.get("bbox")
+            if (not isinstance(bbox, list) or len(bbox) != 4
+                    or any(type(v) not in (int, float) or not math.isfinite(v) for v in bbox)):
+                continue
+            clip = (pymupdf.Rect(bbox) + (-0.6, -0.4, 0.6, 0.4)) & area
+            if clip.is_empty:
+                continue
+            digest = hashlib.sha256(json.dumps([
+                document["input_sha256"], page_number,
+                [round(v, 3) for v in (clip.x0, clip.y0, clip.x1, clip.y1)],
+                "math-crop-v1",
+            ]).encode()).hexdigest()[:24]
+            try:
+                target = _cached_preview(store, f"math-crop-{digest}.png")
+                if not target.exists():
+                    pix = source.get_pixmap(
+                        matrix=pymupdf.Matrix(4.0, 4.0),
+                        clip=clip + (origin.x, origin.y, origin.x, origin.y),
+                        colorspace=pymupdf.csRGB,
+                        alpha=False,
+                    )
+                    atomic_file(target, pix.save)
+                formula["cropPath"] = str(target)
+                formula["cropWidth"] = clip.width
+                formula["cropHeight"] = clip.height
+            except (OSError, ValueError, RuntimeError, pymupdf.mupdf.FzErrorBase):
+                continue
 
 
 def _add_source_font_sizes(page, blocks):

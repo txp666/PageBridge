@@ -209,7 +209,7 @@ def data_root(request):
 def render_for_source(root, source, request):
     page_number = request.get("page", 0)
     width = request.get("width", 1100)
-    if type(page_number) is not int or type(width) is not int or not 140 <= width <= 1800:
+    if type(page_number) is not int or type(width) is not int or not 140 <= width <= 2800:
         raise AppError("预览页码或尺寸无效。")
     source_hash = verified_sha256(source)
     cache = Path(root) / "preview-cache"
@@ -222,7 +222,7 @@ def render_for_source(root, source, request):
         page = pdf[page_number]
         if page.rect.width <= 0 or page.rect.height <= 0:
             raise AppError("PDF 页面尺寸无效。")
-        scale = min(width / page.rect.width, 2400 / page.rect.height)
+        scale = min(width / page.rect.width, 3600 / page.rect.height)
         if not target.exists():
             atomic_file(target, page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False).save)
             created = True

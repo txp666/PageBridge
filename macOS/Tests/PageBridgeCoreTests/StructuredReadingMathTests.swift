@@ -101,4 +101,84 @@ final class StructuredReadingMathTests: XCTestCase {
         XCTAssertLessThan(try XCTUnwrap(bitmap.colorAt(x: 20, y: 50)?.usingColorSpace(.deviceRGB)).redComponent, 0.05)
         XCTAssertGreaterThan(try XCTUnwrap(bitmap.colorAt(x: 50, y: 50)?.usingColorSpace(.deviceRGB)).redComponent, 0.95)
     }
+
+    func testLinearScientificMathParserAndMixedPerTokenLayout() throws {
+        XCTAssertEqual(StructuredReadingLinearMath.parse("OD_{600}"), [
+            .init(text: "OD", script: .normal), .init(text: "600", script: .sub)
+        ])
+        XCTAssertEqual(StructuredReadingLinearMath.parse(#"37^{\circ}\mathrm{C}"#), [
+            .init(text: "37°C", script: .normal)
+        ])
+        XCTAssertEqual(StructuredReadingLinearMath.parse(#"10\ \mu\mathrm{l}"#), [
+            .init(text: "10 μl", script: .normal)
+        ])
+        XCTAssertEqual(StructuredReadingLinearMath.parse("10^{-3}"), [
+            .init(text: "10", script: .normal), .init(text: "-3", script: .sup)
+        ])
+        // Real-world MinerU space-tokenized scientific math, wrappers, delimiters & mixed $...$ text
+        XCTAssertEqual(StructuredReadingLinearMath.parse(#"\tau   =   1 0 0"#), [
+            .init(text: "τ = 100", script: .normal)
+        ])
+        XCTAssertEqual(StructuredReadingLinearMath.parse("- 0 . 5"), [
+            .init(text: "-0.5", script: .normal)
+        ])
+        XCTAssertEqual(StructuredReadingLinearMath.parse(#"K _ { i n i }"#), [
+            .init(text: "K", script: .normal), .init(text: "ini", script: .sub)
+        ])
+        XCTAssertEqual(StructuredReadingLinearMath.parse(#"\tau _ { c m l }   =   0 . 5   \pm   0 . 0 5"#), [
+            .init(text: "τ", script: .normal), .init(text: "cml", script: .sub), .init(text: " = 0.5 ± 0.05", script: .normal)
+        ])
+        XCTAssertEqual(StructuredReadingLinearMath.parse(#"c _ { i j }   = \pm 1"#), [
+            .init(text: "c", script: .normal), .init(text: "ij", script: .sub), .init(text: " = ±1", script: .normal)
+        ])
+        XCTAssertEqual(StructuredReadingLinearMath.parse(#"\left| \lambda   -   1 \right|   \leq   0 . 0 1"#), [
+            .init(text: "|λ - 1| ≤ 0.01", script: .normal)
+        ])
+        XCTAssertEqual(StructuredReadingLinearMath.parse(#"C _ { i } ^ { a v g } :   =   0"#), [
+            .init(text: "C", script: .normal), .init(text: "i", script: .sub), .init(text: "avg", script: .sup), .init(text: " := 0", script: .normal)
+        ])
+        XCTAssertEqual(StructuredReadingLinearMath.parse(#"\mathsf { ( T _ { A } = 2 5 ^ { \circ } C ) }"#), [
+            .init(text: "(T", script: .normal), .init(text: "A", script: .sub), .init(text: " = 25°C)", script: .normal)
+        ])
+        XCTAssertEqual(StructuredReadingLinearMath.parse(#"\mathsf { P a d 2 } { \to } \mathsf { V _ { 0 } } ."#), [
+            .init(text: "Pad2 → V", script: .normal), .init(text: "0", script: .sub), .init(text: ".", script: .normal)
+        ])
+        XCTAssertEqual(StructuredReadingLinearMath.parse(#"\langle S \rangle ( T )"#), [
+            .init(text: "⟨S⟩(T)", script: .normal)
+        ])
+        XCTAssertEqual(StructuredReadingLinearMath.parse(#"e.g. $\Theta _ { i } { = } 1$"#), [
+            .init(text: "e.g. Θ", script: .normal), .init(text: "i", script: .sub), .init(text: " = 1", script: .normal)
+        ])
+        XCTAssertEqual(StructuredReadingLinearMath.parse("$a = 1$ and $b = 2$"), [
+            .init(text: "a = 1 and b = 2", script: .normal)
+        ])
+        XCTAssertNil(StructuredReadingLinearMath.parse(#"\frac{a}{b}"#))
+        XCTAssertNil(StructuredReadingLinearMath.parse(#"\sqrt{x}"#))
+
+        // Mixed linear + complex formulas: linear token renders as attributed text runs without raster crop,
+        // while complex token still uses its image attachment (never all-or-nothing fallback).
+        let linear = StructuredReadingInlineMath(token: "[[PBM_1]]", bbox: [10, 10, 30, 20], latex: "OD_{600}")
+        let complex = StructuredReadingInlineMath(token: "[[PBM_2]]", bbox: [40, 10, 60, 30], latex: #"\frac{a}{b}"#)
+        let block = StructuredReadingBlock(id: "b1", kind: "text", sourceText: "src", status: "translated",
+            inlineMath: [linear, complex])
+        let crops = StructuredReadingMathImages.crops(for: block, image: try image(), pageSize: CGSize(width: 100, height: 100))
+        XCTAssertNil(crops["[[PBM_1]]"])
+        XCTAssertNotNil(crops["[[PBM_2]]"])
+
+        let layout = StructuredReadingTextLayout.fit(
+            text: "测得 $OD_{600}$ 与 $\\frac{a}{b}$",
+            in: CGSize(width: 300, height: 80),
+            preferredFontSize: 12,
+            heading: false,
+            template: "测得 [[PBM_1]] 与 [[PBM_2]]",
+            formulas: [linear, complex],
+            inlineImages: crops
+        )
+        XCTAssertFalse(layout.overflows)
+        XCTAssertEqual(layout.attributedText.string, "测得 OD600 与 \u{fffc}")
+        // Verify subscript '600' has negative baselineOffset.
+        let subIndex = (layout.attributedText.string as NSString).range(of: "600").location
+        let baseline = try XCTUnwrap(layout.attributedText.attribute(.baselineOffset, at: subIndex, effectiveRange: nil) as? CGFloat)
+        XCTAssertLessThan(baseline, 0)
+    }
 }

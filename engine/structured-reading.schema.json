@@ -294,6 +294,11 @@
             "additionalProperties": {"type": "number", "exclusiveMinimum": 0},
             "description": "Optional map of positioned block IDs to the clear right extent of their line, measured in page points. Source bbox remains the region for text removal and locating the original."
           },
+          "layoutBottomEdges": {
+            "type": "object",
+            "additionalProperties": {"type": "number", "exclusiveMinimum": 0},
+            "description": "Optional map of positioned block IDs to verified clear bottom extent in page points, preserving inter-paragraph spacing without crossing rules or adjacent blocks."
+          },
           "cellLayouts": {
             "type": "object",
             "additionalProperties": {

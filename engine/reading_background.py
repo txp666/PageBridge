@@ -15,7 +15,7 @@ import pymupdf
 
 from reading_assets import write_background
 from reading_outlines import clear_outlines, outline_colors, verified_outlines
-from reading_layout import cell_layouts, line_right_edges, source_rect as _rect
+from reading_layout import block_bottom_edges, cell_layouts, line_right_edges, source_rect as _rect
 from reading_tables import table_cells
 
 REDACTION_BATCH = 25
@@ -130,14 +130,14 @@ def _cff_weight(document, xref):
         return None
     font = pymupdf.Font(fontbuffer=data)
     m = pymupdf.mupdf
-    for char in "lIi":
+    for char in "lI":
         gid = font.has_glyph(ord(char))
         if gid:
             mask = pymupdf.Pixmap(m.fz_render_glyph_pixmap(font.this, gid, m.FzMatrix(100, 0, 0, -100, 0, 0),
                                                             m.FzIrect(-200, -200, 200, 200), 8))
-            row = (mask.height // 2) * mask.stride
+            row = int(mask.height * 0.62) * mask.stride
             if mask.width and mask.height:
-                return sum(mask.samples[row:row + mask.width]) >= 12 * 255
+                return sum(mask.samples[row:row + mask.width]) >= 15.5 * 255
     return None
 
 
@@ -444,6 +444,7 @@ def add_page_background(input_source, page_result, *, reading_path=None, include
     page_result.pop("backgroundBlocks", None)
     page_result.pop("backgroundFillBlocks", None)
     page_result["layoutRightEdges"] = {}
+    page_result["layoutBottomEdges"] = {}
     page_result["cellLayouts"] = {}
     translated = translated_blocks(page_result)
     if not translated:
@@ -464,6 +465,7 @@ def add_page_background(input_source, page_result, *, reading_path=None, include
                 page_result["backgroundFillBlocks"] = fills
             page_result["backgroundBlocks"] = ids
             page_result["layoutRightEdges"] = line_right_edges(page_result, pixmap)
+            page_result["layoutBottomEdges"] = block_bottom_edges(page_result, pixmap, page_result["layoutRightEdges"])
             page_result["cellLayouts"] = cell_layouts(page_result, pixmap, cells)
             page_result.pop("decorations", None)
             return []
@@ -566,6 +568,7 @@ def add_page_background(input_source, page_result, *, reading_path=None, include
             _store_background(pixmap, page_result, reading_path)
         page_result["backgroundBlocks"] = background_ids
         page_result["layoutRightEdges"] = line_right_edges(page_result, pixmap)
+        page_result["layoutBottomEdges"] = block_bottom_edges(page_result, pixmap, page_result["layoutRightEdges"])
         page_result["cellLayouts"] = cell_layouts(page_result, pixmap, cells)
         # Their original pixels already exist in the page background. Keeping
         # thousands of duplicate vector commands inflates artifacts and would

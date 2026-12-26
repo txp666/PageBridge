@@ -46,6 +46,12 @@ struct PageBridgeApp: App {
                 Button("搜索全部文档…") { model.librarySearchPresented = true }.keyboardShortcut("f", modifiers: [.command, .shift])
                 Button("加入术语…") { model.addTermRequest = .init(source: model.activeSelectionText) }.keyboardShortcut("d", modifiers: [.command, .shift]).disabled(model.selectedDocument == nil)
             }
+            CommandGroup(after: .toolbar) {
+                Divider()
+                Button("放大") { model.zoom = min(3.0, model.zoom + 0.25) }.keyboardShortcut("=", modifiers: .command).disabled(model.selectedDocument == nil)
+                Button("缩小") { model.zoom = max(0.5, model.zoom - 0.25) }.keyboardShortcut("-", modifiers: .command).disabled(model.selectedDocument == nil)
+                Button("适合宽度") { model.zoom = 1.0 }.keyboardShortcut("0", modifiers: .command).disabled(model.selectedDocument == nil)
+            }
         }
     }
 }

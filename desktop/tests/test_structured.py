@@ -641,6 +641,34 @@ class StructuredReadingTests(unittest.TestCase):
         self.assertGreater(compiled["dropped_builtin_entries"], 0)
         self.assertIsNotNone(compiled["warning"])
 
+    def test_reading_page_enriches_linear_math_segments_288dpi_crops_and_bottom_edges(self):
+        attempt, event, artifact = self.prepare()
+        page = artifact["pages"][0]
+        page["blocks"][0].update(
+            status="translated",
+            translatedText="在 $37^{\\circ}\\mathrm{C}$ 下 $OD_{600}$ 与 $\\frac{a}{b}$ 测试。",
+            translatedTemplate="在 [[PBM_1]] 下 [[PBM_2]] 与 [[PBM_3]] 测试。",
+            inlineMath=[
+                {"token": "[[PBM_1]]", "latex": r"37^{\circ}\mathrm{C}", "bbox": [20, 20, 45, 32]},
+                {"token": "[[PBM_2]]", "latex": "OD_{600}", "bbox": [50, 20, 80, 32]},
+                {"token": "[[PBM_3]]", "latex": r"\frac{a}{b}", "bbox": [85, 18, 105, 38]},
+            ],
+        )
+        self.save_modified(event, artifact)
+        committed = self.store.commit_result(self.doc["id"], attempt, event)
+        result = structured.page_result(self.store, dict(document_id=self.doc["id"], page=1))
+        self.assertIn("layoutBottomEdges", result)
+        formulas = result["blocks"][0]["inlineMath"]
+        self.assertEqual(formulas[0]["segments"], [{"text": "37°C", "script": "normal"}])
+        self.assertEqual(formulas[1]["segments"], [{"text": "OD", "script": "normal"}, {"text": "600", "script": "sub"}])
+        self.assertNotIn("cropPath", formulas[1])
+        self.assertNotIn("segments", formulas[2])
+        self.assertTrue(Path(formulas[2]["cropPath"]).is_file())
+        # High-zoom render up to 2800 px is accepted by bridge.
+        import bridge
+        rendered = bridge.dispatch({"action": "render", "document_id": self.doc["id"], "page": 0, "width": 2400}, self.store.root)
+        self.assertTrue(Path(rendered["path"]).is_file())
+
     def test_post_commit_tampering_is_not_silently_read(self):
         attempt, event, _ = self.prepare()
         result = self.store.commit_result(self.doc["id"], attempt, event)
