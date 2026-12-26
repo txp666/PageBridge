@@ -10,6 +10,7 @@ namespace PageBridge.Windows;
 public sealed partial class MainWindow
 {
     private bool updatingReaderZoom;
+    private int customZoomItemIndex = -1;
 
     private void InitializeShortcuts()
     {
@@ -38,6 +39,8 @@ public sealed partial class MainWindow
         AddShortcut(VirtualKey.Add, VirtualKeyModifiers.Control, () => ZoomBy(.25), ReaderAvailable);
         AddShortcut((VirtualKey)189, VirtualKeyModifiers.Control, () => ZoomBy(-.25), ReaderAvailable);
         AddShortcut(VirtualKey.Subtract, VirtualKeyModifiers.Control, () => ZoomBy(-.25), ReaderAvailable);
+        AddShortcut(VirtualKey.Number0, VirtualKeyModifiers.Control, () => { SetReaderZoom(1.0); return Task.CompletedTask; }, ReaderAvailable);
+        AddShortcut(VirtualKey.NumberPad0, VirtualKeyModifiers.Control, () => { SetReaderZoom(1.0); return Task.CompletedTask; }, ReaderAvailable);
 
         // A focused text field keeps its own undo.
         bool AnnotationHistoryAvailable() => ReaderAvailable() && FocusManager.GetFocusedElement(root.XamlRoot) is not (TextBox or PasswordBox or RichEditBox);
@@ -61,6 +64,14 @@ public sealed partial class MainWindow
         root.KeyboardAccelerators.Add(shortcut);
     }
 
+    private void ZoomByWheel(int delta)
+    {
+        if (selected is null || settingsOverlay is not null || delta == 0) return;
+        double next = Math.Round(magnification * Math.Pow(1.12, delta / 120.0), 2);
+        if (Math.Abs(next - magnification) < 0.01) next = magnification + (delta > 0 ? 0.05 : -0.05);
+        SetReaderZoom(next);
+    }
+
     private void SetReaderZoom(double scale)
     {
         if (updatingReaderZoom || !double.IsFinite(scale)) return;
@@ -72,13 +83,32 @@ public sealed partial class MainWindow
             magnification = scale;
             originalPages.SetZoom(scale); structuredReading.SetZoom(scale);
             SynchronizeReaders();
-            if (scale == 1 && zoom.SelectedItem?.ToString() == "适合宽度") return;
+            if (Math.Abs(scale - 1) < .001 && zoom.SelectedItem?.ToString() == "适合宽度") return;
             string label = Math.Round(scale * 100).ToString(CultureInfo.InvariantCulture) + "%";
             int index = -1;
             for (int i = 0; i < zoom.Items.Count; i++)
-                if (string.Equals(zoom.Items[i]?.ToString(), label, StringComparison.Ordinal)) { index = i; break; }
-            if (index < 0) { zoom.Items.Add(label); index = zoom.Items.Count - 1; }
-            zoom.SelectedIndex = index;
+                if (i != customZoomItemIndex && string.Equals(zoom.Items[i]?.ToString(), label, StringComparison.Ordinal)) { index = i; break; }
+            if (index >= 0)
+            {
+                if (customZoomItemIndex >= 0 && customZoomItemIndex < zoom.Items.Count)
+                {
+                    zoom.Items.RemoveAt(customZoomItemIndex);
+                    if (index > customZoomItemIndex) index--;
+                    customZoomItemIndex = -1;
+                }
+                zoom.SelectedIndex = index;
+            }
+            else
+            {
+                if (customZoomItemIndex >= 0 && customZoomItemIndex < zoom.Items.Count)
+                    zoom.Items[customZoomItemIndex] = label;
+                else
+                {
+                    zoom.Items.Add(label);
+                    customZoomItemIndex = zoom.Items.Count - 1;
+                }
+                zoom.SelectedIndex = customZoomItemIndex;
+            }
         }
         finally { updatingReaderZoom = false; }
     }

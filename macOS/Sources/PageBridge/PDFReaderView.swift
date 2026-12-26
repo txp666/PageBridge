@@ -21,6 +21,7 @@ struct PDFReaderView: NSViewRepresentable {
     var searchHighlights: [Int: [NSRange]] = [:]
     var workspace: ReaderWorkspace? = nil
     var documentID: UUID? = nil
+    var onZoomFactor: ((Double) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -129,6 +130,7 @@ struct PDFReaderView: NSViewRepresentable {
             }
             pdf.onAddTerm = { [weak self] text in self?.parent.workspace?.onAddTerm?(text) }
             pdf.onAskAssistant = { [weak self] text in self?.parent.workspace?.onAskAssistant?(text) }
+            pdf.onZoomFactor = { [weak self] factor in self?.parent.onZoomFactor?(factor) }
         }
 
         func detach() {
@@ -147,6 +149,7 @@ struct PDFReaderView: NSViewRepresentable {
             container?.pdfView.onScrollFocus = nil
             container?.pdfView.onOpenAnnotation = nil
             container?.pdfView.onDeleteAnnotation = nil
+            container?.pdfView.onZoomFactor = nil
             invalidatePageReport()
             parent.synchronizer.unregister(self)
             container?.onLayout = nil
@@ -513,6 +516,7 @@ final class AnnotationPDFView: PDFView {
     var onAddTerm: ((String) -> Void)?
     var onAskAssistant: ((String) -> Void)?
     var onDeleteAnnotation: ((PDFAnnotation) -> Void)?
+    var onZoomFactor: ((Double) -> Void)?
 
     private func managedAnnotation(at point: NSPoint, notesOnly: Bool = true) -> PDFAnnotation? {
         guard onOpenAnnotation != nil, let document,
@@ -593,7 +597,21 @@ final class AnnotationPDFView: PDFView {
         guard let annotation = sender.representedObject as? PDFAnnotation else { return }
         onDeleteAnnotation?(annotation)
     }
+    override func magnify(with event: NSEvent) {
+        onScrollFocus?()
+        let factor = max(0.5, 1.0 + Double(event.magnification))
+        onZoomFactor?(factor)
+    }
+
     override func scrollWheel(with event: NSEvent) {
+        let mods = event.modifierFlags.intersection([.command, .control])
+        if !mods.isEmpty && event.momentumPhase.isEmpty && abs(event.scrollingDeltaY) > 0 {
+            onScrollFocus?()
+            let delta = Double(event.scrollingDeltaY)
+            let factor = event.hasPreciseScrollingDeltas ? pow(1.006, delta) : pow(1.12, delta / 3.0)
+            onZoomFactor?(factor)
+            return
+        }
         onScrollFocus?()
         super.scrollWheel(with: event)
     }

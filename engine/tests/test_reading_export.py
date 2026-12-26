@@ -437,5 +437,162 @@ class ReadingExportTests(unittest.TestCase):
         self.assertFalse(output.exists())
 
 
+    def test_linear_scientific_math_parser_and_vector_export(self):
+        from reading_formulas import linear_math_html, parse_linear_math
+        self.assertEqual(parse_linear_math("OD_{600}"), [{"text": "OD", "script": "normal"}, {"text": "600", "script": "sub"}])
+        self.assertEqual(linear_math_html("OD_{600}"), "OD<sub>600</sub>")
+        self.assertEqual(linear_math_html("10^{-3}"), "10<sup>-3</sup>")
+        self.assertEqual(linear_math_html(r"37^{\circ}\mathrm{C}"), "37°C")
+        self.assertEqual(linear_math_html(r"10\ \mu\mathrm{l}"), "10 μl")
+        self.assertEqual(linear_math_html(r"\mathrm{CO}_{2}"), "CO<sub>2</sub>")
+        self.assertEqual(linear_math_html(r"K_D"), "K<sub>D</sub>")
+        self.assertEqual(linear_math_html(r"p < 0.05"), "p &lt; 0.05")
+        # Complex 2D math must remain None so it stays raster/crop rendered.
+        for complex_expr in (r"\frac{a}{b}", r"\sqrt{x+1}", r"\sum_{i=1}^n x_i", r"\hat{\beta}", r"a^{b^c}", r"\unknowncmd{x}"):
+            self.assertIsNone(parse_linear_math(complex_expr), complex_expr)
+            self.assertIsNone(linear_math_html(complex_expr), complex_expr)
+
+        # Exporting a block with linear inlineMath emits searchable vector HTML (zero formula PNG images).
+        source = self.root / "linear-math.pdf"
+        with pymupdf.open() as doc:
+            page = doc.new_page(width=420, height=200)
+            page.insert_text((36, 60), "Optical density OD600 at 37 C.", fontsize=10)
+            doc.save(source)
+        boxes = native_blocks(source, 1)
+        src = next(iter(boxes))
+        reading = draft(source, {1: [{
+            "kind": "text", "bbox": boxes[src], "sourceText": "Optical density $OD_{600}$ at $37^{\\circ}\\mathrm{C}$.",
+            "translatedText": "在 $37^{\\circ}\\mathrm{C}$ 下测得 $OD_{600}$ 光密度。",
+            "translatedTemplate": "在 [[PBM_2]] 下测得 [[PBM_1]] 光密度。",
+            "inlineMath": [
+                {"token": "[[PBM_1]]", "latex": "OD_{600}", "bbox": [110, 48, 140, 62]},
+                {"token": "[[PBM_2]]", "latex": r"37^{\circ}\mathrm{C}", "bbox": [155, 48, 178, 62]},
+            ],
+            "status": "translated",
+        }]}, self.root)
+        output = self.root / "linear-math-out.pdf"
+        export(source, reading, output, "translated")
+        with pymupdf.open(output) as out:
+            self.assertEqual(len(out[0].get_images(full=True)), 0)
+            extracted = out[0].get_text().replace("\n", "")
+            self.assertIn("OD", extracted)
+            self.assertIn("600", extracted)
+            self.assertIn("37°C", extracted)
+
+    def test_block_bottom_edges_stops_before_peer_and_rule(self):
+        from reading_layout import block_bottom_edges
+        pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 400, 400), False)
+        pix.clear_with(255)
+        # Draw a dark horizontal rule at y=120 (page y=120 at scale 1.0)
+        pix.set_rect(pymupdf.IRect(20, 120, 200, 122), (0, 0, 0))
+        page = {
+            "width": 400.0, "height": 400.0,
+            "backgroundBlocks": ["b1", "b2"],
+            "blocks": [
+                {"id": "b1", "kind": "text", "bbox": [20, 40, 180, 70], "sourceText": "Paragraph one", "status": "translated"},
+                {"id": "b2", "kind": "text", "bbox": [20, 100, 180, 114], "sourceText": "Paragraph two", "status": "translated"},
+            ],
+        }
+        bottoms = block_bottom_edges(page, pix, {})
+        self.assertIn("b1", bottoms)
+        self.assertLess(bottoms["b1"], 98.0)  # Must leave inter-paragraph gap before b2 (y0=100)
+        self.assertIn("b2", bottoms)
+        self.assertLessEqual(bottoms["b2"], 120.5)  # Must stop before dark rule at y=120
+
+    def test_bilingual_exports_deduplicate_nested_metadata_and_indexed_images_and_preserve_forward_links(self):
+        source = self.root / "nested-images.pdf"
+        with pymupdf.open() as doc:
+            doc.new_page(width=300, height=300)
+            doc.new_page(width=300, height=300)
+            p1, p2 = doc[0], doc[1]
+            p1.insert_text((24, 40), "Page one heading text.", fontsize=10)
+            p2.insert_text((24, 40), "Page two body text.", fontsize=10)
+            # Forward internal link on page 1 targeting page 2
+            p1.insert_link({"kind": pymupdf.LINK_GOTO, "from": pymupdf.Rect(20, 25, 160, 45), "page": 1, "to": pymupdf.Point(24, 40)})
+            # Insert a non-trivial image with BOTH indirect /Metadata stream AND 2-level indirect /ColorSpace -> /Indexed stream
+            pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 80, 80), False)
+            pix.clear_with(180)
+            img_xref = p1.insert_image(pymupdf.Rect(24, 80, 160, 216), pixmap=pix)
+            meta_xref = doc.get_new_xref()
+            doc.update_object(meta_xref, "<</Type/Metadata/Subtype/XML>>")
+            doc.update_stream(meta_xref, b"<x:xmpmeta>shared image metadata payload</x:xmpmeta>")
+            doc.xref_set_key(img_xref, "Metadata", f"{meta_xref} 0 R")
+            # Also add a 3-level indirect chain on page 2 (Image -> indirect ColorSpace array -> palette stream)
+            idx_pix = pymupdf.Pixmap(pymupdf.csGRAY, pymupdf.IRect(0, 0, 32, 32), False)
+            idx_pix.clear_with(64)
+            idx_img = p2.insert_image(pymupdf.Rect(24, 80, 120, 176), pixmap=idx_pix)
+            pal_xref = doc.get_new_xref()
+            doc.update_object(pal_xref, "<<>>")
+            doc.update_stream(pal_xref, bytes(range(256)) * 3)
+            cs_xref = doc.get_new_xref()
+            doc.update_object(cs_xref, f"[/Indexed /DeviceRGB 255 {pal_xref} 0 R]")
+            doc.xref_set_key(idx_img, "ColorSpace", f"{cs_xref} 0 R")
+            p2.insert_text((24, 240), "Indexed image page.", fontsize=9)
+            doc.save(source)
+
+        b1 = native_blocks(source, 1)
+        b2 = native_blocks(source, 2)
+        src1 = next(iter(b1))
+        src2 = next(iter(b2))
+        reading = draft(source, {
+            1: [{"kind": "text", "bbox": b1[src1], "sourceText": src1, "translatedText": "第一页中文标题。", "status": "translated"}],
+            2: [{"kind": "text", "bbox": b2[src2], "sourceText": src2, "translatedText": "第二页中文正文。", "status": "translated"}],
+        }, self.root)
+
+        for kind in ("bilingual_side_by_side", "bilingual"):
+            out_path = self.root / f"dedup-{kind}.pdf"
+            export(source, reading, out_path, kind)
+            with pymupdf.open(out_path) as out:
+                image_xrefs = [x for x in range(1, out.xref_length()) if out.xref_get_key(x, "Subtype") == ("name", "/Image")]
+                # Both original and translated sides share the physical image objects (no duplicated pairs).
+                self.assertLessEqual(len(image_xrefs), 2, f"{kind}: unexpected image xrefs {image_xrefs}")
+                if kind == "bilingual_side_by_side":
+                    self.assertEqual(len(out[0].get_image_info()), 2)
+                    goto_links = [lnk for lnk in out[0].get_links() if lnk.get("kind") == pymupdf.LINK_GOTO]
+                    self.assertGreaterEqual(len(goto_links), 2)
+                    self.assertTrue(all(lnk.get("page") == 1 for lnk in goto_links))
+
+    def test_multi_pass_compaction_preserves_distinct_identical_page_link_targets(self):
+        # Two identical pages with distinct incoming link targets must not collapse destinations.
+        doc = pymupdf.open()
+        doc.new_page(width=200, height=200)
+        doc.new_page(width=200, height=200)
+        doc.new_page(width=200, height=200)
+        doc[0].insert_text((20, 40), "Index page", fontsize=10)
+        doc[1].insert_text((20, 40), "Identical page", fontsize=10)
+        doc[2].insert_text((20, 40), "Identical page", fontsize=10)
+        doc[0].insert_link({"kind": pymupdf.LINK_GOTO, "from": pymupdf.Rect(20, 60, 100, 80), "page": 1, "to": pymupdf.Point(20, 40)})
+        doc[0].insert_link({"kind": pymupdf.LINK_GOTO, "from": pymupdf.Rect(20, 90, 100, 110), "page": 2, "to": pymupdf.Point(20, 40)})
+        out_path = self.root / "distinct-pages.pdf"
+        async def noop():
+            return None
+        asyncio.run(reading_export._save_compacted_pdf(doc, str(out_path), 3, noop))
+        doc.close()
+        with pymupdf.open(out_path) as check:
+            targets = sorted(lnk["page"] for lnk in check[0].get_links() if lnk.get("kind") == pymupdf.LINK_GOTO)
+            self.assertEqual(targets, [1, 2])
+
+    def test_linear_math_mineru_space_tokenized_and_extended_symbols(self):
+        from reading_formulas import linear_math_html, parse_linear_math
+
+        self.assertEqual(linear_math_html(r"OD_{600}"), "OD<sub>600</sub>")
+        self.assertEqual(linear_math_html(r"37^{\circ}\mathrm{C}"), "37°C")
+        self.assertEqual(linear_math_html(r"10\ \mu\mathrm{l}"), "10 μl")
+        self.assertEqual(linear_math_html(r"\tau   =   1 0 0"), "τ = 100")
+        self.assertEqual(linear_math_html(r"- 0 . 5"), "-0.5")
+        self.assertEqual(linear_math_html(r"K _ { i n i }"), "K<sub>ini</sub>")
+        self.assertEqual(linear_math_html(r"\tau _ { c m l }   =   0 . 5   \pm   0 . 0 5"), "τ<sub>cml</sub> = 0.5 ± 0.05")
+        self.assertEqual(linear_math_html(r"c _ { i j }   = \pm 1"), "c<sub>ij</sub> = ±1")
+        self.assertEqual(linear_math_html(r"\left| \lambda   -   1 \right|   \leq   0 . 0 1"), "|λ - 1| ≤ 0.01")
+        self.assertEqual(linear_math_html(r"C _ { i } ^ { a v g } :   =   0"), "C<sub>i</sub><sup>avg</sup> := 0")
+        self.assertEqual(linear_math_html(r"\mathsf { ( T _ { A } = 2 5 ^ { \circ } C ) }"), "(T<sub>A</sub> = 25°C)")
+        self.assertEqual(linear_math_html(r"\mathsf { P a d 2 } { \to } \mathsf { V _ { 0 } } ."), "Pad2 → V<sub>0</sub>.")
+        self.assertEqual(linear_math_html(r"\langle S \rangle ( T )"), "⟨S⟩(T)")
+        self.assertEqual(linear_math_html(r"e.g. $\Theta _ { i } { = } 1$"), "e.g. Θ<sub>i</sub> = 1")
+        self.assertEqual(linear_math_html(r"$a = 1$ and $b = 2$"), "a = 1 and b = 2")
+        self.assertEqual(linear_math_html(r"\scriptstyle \partial V _ { \mathsf { d d } }"), "∂V<sub>dd</sub>")
+        self.assertIsNone(parse_linear_math(r"\frac{a}{b}"))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,5 +1,17 @@
 # 版本记录
 
+## 0.8.1 / build 30 — 结构化阅读排版可读性升级、双栏滚轮缩放与双语 PDF 导出体积压缩
+
+- 升级结构化阅读页与译文 PDF 的公式、字重与行距排版：新增确定性白名单线性科学符号解析（兼容 MinerU 空格分词公式），将 `OD₆₀₀`、`37°C`、`10 μl`、`τ = 100`、`|λ - 1| ≤ 0.01` 等行内上下标与希腊字母直出为清晰矢量文本并对齐基线（已保存旧译稿无需重译即可自动生效），复杂二维分式与根式升级为 288 DPI 高清裁切并保持基线下沉；修正 CFF 粗体判定阈值，Windows 阅读页改用 `Segoe UI, Microsoft YaHei` 并限制正文字重为常规，全端统一两阶段自适应行距与像素级安全底部空间扩展（`layoutBottomEdges`），移除遮挡正文的悬浮橙色溢出方块。（#38）
+- 统一双栏阅读缩放交互：Windows 原文与译文双栏均支持 `Ctrl + 滚轮` 连续缩放与 `Ctrl + 0` 重置（光栅渲染上限提升至 2800 px 并加入防抖）；macOS 双栏统一支持触控板双指捏合、`⌘` / `⌃` + 滚轮缩放及 `⌘=` / `⌘-` / `⌘0` 快捷键。（#38）
+- 修复双语导出 PDF 残留重复图像对象导致体积偏大的问题：交错双语导出跨页复用 `graft_map`，并排双语导出预先建页以保留前向页内跳转链接；导出保存升级为最多 4 轮带页面 xref、链接与目录语义校验的 `garbage=4` 收敛压缩，实测多图论文双语 PDF 体积减少约 43% 且重复图像对象清零。（#39）
+
+**English**
+
+- Upgrade structured-reading and translated-PDF typography for inline scientific notation, font weight, and line spacing: parse linear scientific formulas (including space-tokenized MinerU LaTeX such as `OD₆₀₀`, `37°C`, `10 μl`, `τ = 100`, and `|λ - 1| ≤ 0.01`) into crisp baseline-aligned vector text—retroactively upgrading saved drafts without re-translation—while rendering complex 2D equations at 288 DPI with proper baseline descent; tighten CFF bold detection, cap body weight to regular with `Segoe UI, Microsoft YaHei` on Windows, unify two-stage adaptive leading and pixel-verified bottom breathing room (`layoutBottomEdges`), and remove the opaque floating orange overflow square. (#38)
+- Unify dual-pane zoom controls: add `Ctrl + MouseWheel` zoom and `Ctrl + 0` reset across both panes on Windows (raising raster render width up to 2800 px with debounce), and unify trackpad pinch, `⌘` / `⌃` + scroll wheel, and `⌘=` / `⌘-` / `⌘0` across both panes on macOS. (#38)
+- Eliminate duplicate image streams in bilingual PDF exports: share a single `graft_map` across interleaved bilingual pages, pre-create spreads so forward internal links survive 2-up side-by-side export, and run bounded multi-pass `garbage=4` compaction with `/Page` xref, link, and TOC invariants—cutting image-heavy bilingual PDF size by ~43% with zero duplicate image objects. (#39)
+
 ## 0.8.0 / build 29 — 大文档渐进出稿、并排双语／Markdown 导出、原页编辑与跨端全面提速
 
 - 修复 Windows 打开「翻译服务设置」与「组件与缓存」固定延迟 2–3 秒的问题：面板和弹窗改为立即显示加载态并异步填数，「组件与缓存」支持原地刷新；服务配置与缓存统计统一复用常驻本地会话，避免重复冷启动 Python；缓存统计移出文档库文件锁，并改用 `os.scandir` 与按 `ready.json` 失效的 `.venv` 体积缓存，在毫秒级响应的同时保留完整的 MinerU 本地组件占用统计。（#35）

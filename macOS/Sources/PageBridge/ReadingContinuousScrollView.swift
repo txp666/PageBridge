@@ -12,6 +12,7 @@ struct ReadingContinuousScrollView: NSViewRepresentable {
     let zoom: Double
     let synchronizesScrolling: Bool
     let synchronizer: ReadingScrollSynchronizer
+    var onZoomFactor: ((Double) -> Void)? = nil
     var contentRevision: AnyHashable = 0
     let content: (Int, CGFloat) -> AnyView
 
@@ -76,6 +77,9 @@ struct ReadingContinuousScrollView: NSViewRepresentable {
                 self.handlingUserScroll = true
                 DispatchQueue.main.async { [weak self] in self?.handlingUserScroll = false }
             }
+            scroll.onZoomFactor = { [weak self] factor in
+                self?.parent.onZoomFactor?(factor)
+            }
             parent.synchronizer.register(self)
         }
 
@@ -83,7 +87,7 @@ struct ReadingContinuousScrollView: NSViewRepresentable {
             invalidatePageReport()
             if let observer { NotificationCenter.default.removeObserver(observer) }
             observer = nil
-            scroll?.onLayout = nil; scroll?.onUserScroll = nil
+            scroll?.onLayout = nil; scroll?.onUserScroll = nil; scroll?.onZoomFactor = nil
             parent.synchronizer.unregister(self)
         }
 
@@ -231,9 +235,23 @@ struct ReadingContinuousScrollView: NSViewRepresentable {
 final class ReadingContinuousScrollContainer: NSScrollView {
     var onLayout: (() -> Void)?
     var onUserScroll: (() -> Void)?
+    var onZoomFactor: ((Double) -> Void)?
     override func layout() { super.layout(); onLayout?() }
     override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); onLayout?() }
-    override func scrollWheel(with event: NSEvent) { onUserScroll?(); super.scrollWheel(with: event) }
+    override func magnify(with event: NSEvent) {
+        let factor = max(0.5, 1.0 + Double(event.magnification))
+        onZoomFactor?(factor)
+    }
+    override func scrollWheel(with event: NSEvent) {
+        let mods = event.modifierFlags.intersection([.command, .control])
+        if !mods.isEmpty && event.momentumPhase.isEmpty && abs(event.scrollingDeltaY) > 0 {
+            let delta = Double(event.scrollingDeltaY)
+            let factor = event.hasPreciseScrollingDeltas ? pow(1.006, delta) : pow(1.12, delta / 3.0)
+            onZoomFactor?(factor)
+            return
+        }
+        onUserScroll?(); super.scrollWheel(with: event)
+    }
 }
 private final class ReadingContinuousDocumentView: NSView {
     override var isFlipped: Bool { true }

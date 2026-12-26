@@ -63,6 +63,8 @@ public sealed partial class MainWindow : Window
         originalPages.Activated += _ => ActivateOriginal();
         originalPages.PositionChanged += ReaderPositionChanged;
         originalPages.PreviewError += message => status.Text = "预览加载失败：" + message;
+        originalPages.ZoomWheelRequested += ZoomByWheel;
+        structuredReading.ZoomWheelRequested += ZoomByWheel;
         sync.Toggled += (_, _) => { SynchronizeReaders(); UpdatePDFPaneLabels(); };
         Closed += (_, _) => { windowClosed = true; updatesPolling?.Cancel(); documentSearchCancellation?.Cancel(); readingTimer?.Stop(); assistantPanel.Dispose(); annotationsPanel.Dispose(); originalPages.Clear(); structuredReading.Clear(); backend.Dispose(); };
         AppWindow.Closing += async (_, e) =>

@@ -1,9 +1,11 @@
+using System.Text;
 using System.Text.Json.Nodes;
 using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Documents;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
 using global::Windows.Foundation;
 
 namespace PageBridge.Windows;
@@ -11,6 +13,9 @@ namespace PageBridge.Windows;
 internal sealed partial class StructuredReadingPane
 {
     private readonly record struct MathFragment(string Text, JsonNode? Math);
+    private sealed record ScaledAttachment(FrameworkElement Element, double BaseWidth, double BaseHeight, bool IsScriptText, bool IsSup);
+
+    private static readonly FontFamily ReadingFontFamily = new("Segoe UI, Microsoft YaHei");
 
     // Tokens are supplied by the parser, never inferred from document prose.
     private static IEnumerable<MathFragment> MathFragments(string template, JsonArray spans)
@@ -31,6 +36,79 @@ internal sealed partial class StructuredReadingPane
             yield return new MathFragment("", selected);
             cursor = position + token.Length;
         }
+    }
+
+    private static bool TryFormatUnicodeScript(string text, string script, out string formatted)
+    {
+        formatted = "";
+        if (string.IsNullOrEmpty(text)) return false;
+        var sb = new StringBuilder(text.Length);
+        foreach (char ch in text)
+        {
+            char mapped = script == "sup"
+                ? ch switch
+                {
+                    '0' => '⁰', '1' => '¹', '2' => '²', '3' => '³', '4' => '⁴',
+                    '5' => '⁵', '6' => '⁶', '7' => '⁷', '8' => '⁸', '9' => '⁹',
+                    '+' => '⁺', '-' => '⁻', '=' => '⁼', '(' => '⁽', ')' => '⁾', 'n' => 'ⁿ',
+                    _ => '\0'
+                }
+                : ch switch
+                {
+                    '0' => '₀', '1' => '₁', '2' => '₂', '3' => '₃', '4' => '₄',
+                    '5' => '₅', '6' => '₆', '7' => '₇', '8' => '₈', '9' => '₉',
+                    '+' => '₊', '-' => '₋', '=' => '₌', '(' => '₍', ')' => '₎',
+                    'a' => 'ₐ', 'e' => 'ₑ', 'o' => 'ₒ', 'x' => 'ₓ',
+                    _ => '\0'
+                };
+            if (mapped == '\0') return false;
+            sb.Append(mapped);
+        }
+        formatted = sb.ToString();
+        return true;
+    }
+
+    private static bool TryFormatLinearSegmentsAsPlainText(JsonNode? math, out string plain)
+    {
+        plain = "";
+        if (math?["segments"] is not JsonArray { Count: > 0 } segments) return false;
+        var sb = new StringBuilder();
+        foreach (var seg in segments)
+        {
+            string segText = Text(seg, "text");
+            string script = Text(seg, "script");
+            if (script is "" or "normal") sb.Append(segText);
+            else if (TryFormatUnicodeScript(segText, script, out string mapped)) sb.Append(mapped);
+            else return false;
+        }
+        plain = sb.ToString();
+        return plain.Length > 0;
+    }
+
+    internal static string FormatBlockDisplayText(JsonNode block, string fallback)
+    {
+        var spans = block["inlineMath"] as JsonArray;
+        string template = Text(block, "translatedTemplate");
+        if (spans is not { Count: > 0 } || template.Length == 0) return fallback;
+        var sb = new StringBuilder(template.Length);
+        foreach (var fragment in MathFragments(template, spans))
+        {
+            if (fragment.Math is null) { sb.Append(fragment.Text); continue; }
+            if (TryFormatLinearSegmentsAsPlainText(fragment.Math, out string plain)) { sb.Append(plain); continue; }
+            if (fragment.Math["segments"] is JsonArray { Count: > 0 } segments)
+            {
+                foreach (var seg in segments)
+                {
+                    string segText = Text(seg, "text");
+                    string script = Text(seg, "script");
+                    if (script is "sub" or "sup" && TryFormatUnicodeScript(segText, script, out string mapped)) sb.Append(mapped);
+                    else sb.Append(segText);
+                }
+                continue;
+            }
+            sb.Append('$').Append(Text(fragment.Math, "latex")).Append('$');
+        }
+        return sb.ToString();
     }
 
     // Each explicit paragraph has its own first line. Wrapped lines use the normal left edge.
@@ -60,6 +138,77 @@ internal sealed partial class StructuredReadingPane
         return Text(block, "kind") == "heading" ? 18 : 12;
     }
 
+    private static global::Windows.UI.Text.FontWeight ResolveFontWeight(JsonNode block, bool heading)
+    {
+        if (heading) return Microsoft.UI.Text.FontWeights.SemiBold;
+        if (block["sourceBold"]?.GetValue<bool>() == true)
+        {
+            string sourceText = Text(block, "sourceText").Trim();
+            bool isShortLabel = (sourceText.Length < 80 && !sourceText.Contains('\n'))
+                || Text(block, "sourceType") == "table_cell";
+            if (isShortLabel) return Microsoft.UI.Text.FontWeights.SemiBold;
+        }
+        return Microsoft.UI.Text.FontWeights.Normal;
+    }
+
+    private static (bool Fits, double Size) FitBestSize(FrameworkElement text, double width, double height, double initial, double minimum, Action<double> apply)
+    {
+        bool Fits(double size)
+        {
+            apply(size);
+            text.Measure(new Size(width, double.PositiveInfinity));
+            return text.DesiredSize.Height <= height + .01 && text.DesiredSize.Width <= width + .01;
+        }
+        if (Fits(initial)) return (true, initial);
+        if (!Fits(minimum)) return (false, minimum);
+        double low = minimum, high = initial;
+        for (int i = 0; i < 6; i++)
+        {
+            double middle = (low + high) / 2;
+            if (Fits(middle)) low = middle;
+            else high = middle;
+        }
+        Fits(low);
+        return (true, low);
+    }
+
+    private static bool FitAdaptive(FrameworkElement text, double width, double height, double initial, double minimum, Action<double, double, double> apply)
+    {
+        const double preferredLeading = 1.30, compactLeading = 1.20;
+        const double preferredGap = 0.18, compactGap = 0.06;
+
+        // 1. Try full size with comfortable CJK leading first.
+        apply(initial, preferredLeading, preferredGap);
+        text.Measure(new Size(width, double.PositiveInfinity));
+        if (text.DesiredSize.Height <= height + .01 && text.DesiredSize.Width <= width + .01)
+            return true;
+
+        // 2. If bounded tightly, relax leading to compact before shrinking glyph size.
+        apply(initial, compactLeading, compactGap);
+        text.Measure(new Size(width, double.PositiveInfinity));
+        if (text.DesiredSize.Height <= height + .01 && text.DesiredSize.Width <= width + .01)
+            return true;
+
+        // 3. Binary search both leading tiers and prefer comfortable leading when glyph loss < 5%.
+        var pref = FitBestSize(text, width, height, initial, minimum, size => apply(size, preferredLeading, preferredGap));
+        var comp = FitBestSize(text, width, height, initial, minimum, size => apply(size, compactLeading, compactGap));
+        if (pref.Fits && (!comp.Fits || pref.Size >= comp.Size * 0.95))
+        {
+            apply(pref.Size, preferredLeading, preferredGap);
+            text.Measure(new Size(width, double.PositiveInfinity));
+            return true;
+        }
+        if (comp.Fits)
+        {
+            apply(comp.Size, compactLeading, compactGap);
+            text.Measure(new Size(width, double.PositiveInfinity));
+            return true;
+        }
+        apply(minimum, compactLeading, 0);
+        text.Measure(new Size(width, double.PositiveInfinity));
+        return false;
+    }
+
     private static (FrameworkElement Content, bool Overflow) TranslatedContent(JsonNode block, double width, double height,
         double pageWidth, double pageHeight, ImageSource source, global::Windows.UI.Color background, string? alignment)
     {
@@ -71,62 +220,193 @@ internal sealed partial class StructuredReadingPane
         var foreground = new SolidColorBrush(color);
         TextAlignment? textAlignment = alignment switch { "center" => TextAlignment.Center, "right" => TextAlignment.Right,
             "left" => TextAlignment.Left, _ => null };
-        // Small print (references, citations, footers) is often below the reader minimum, and
-        // Chinese runs wider per character: let it shrink to 85% of its original size. Body
-        // text of 9.4 pt or more keeps the reader minimum.
         double minimum = Math.Max(5, Math.Min(Text(block, "sourceType") == "table_cell" ? 6.5 : 8, reference * 0.85));
         double initial = Math.Max(minimum, reference);
-        var weight = block["sourceBold"]?.GetValue<bool>() switch
-        {
-            true => Microsoft.UI.Text.FontWeights.Bold,
-            false => Microsoft.UI.Text.FontWeights.Normal,
-            null => heading ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal
-        };
+        var weight = ResolveFontWeight(block, heading);
         var spans = block["inlineMath"] as JsonArray;
         string template = Text(block, "translatedTemplate");
         bool hasMath = spans is { Count: > 0 } && template.Length > 0;
-        if (!hasMath && indent == 0)
+
+        // Fast path: if all inline math resolves to pure Unicode runs (e.g. OD₆₀₀, 37°C, 10 μl, 10⁻³),
+        // render cleanly as a single native TextBlock when there is no indent or multi-paragraph gap.
+        string? purePlainText = null;
+        if (!hasMath)
         {
-            var plain = new TextBlock { Text = Text(block, "translatedText"), TextWrapping = TextWrapping.Wrap, TextTrimming = TextTrimming.CharacterEllipsis,
-                FontFamily = new FontFamily("Microsoft YaHei UI"), FontWeight = weight, Foreground = foreground,
-                LineStackingStrategy = LineStackingStrategy.BlockLineHeight, IsHitTestVisible = false };
-            if (textAlignment.HasValue) plain.TextAlignment = textAlignment.Value;
-            bool overflow = !FitContent(plain, width, height, initial, size => { plain.FontSize = size; plain.LineHeight = size * 1.15; }, minimum);
-            plain.Width = width; plain.Height = height; return (plain, overflow);
+            purePlainText = Text(block, "translatedText");
         }
-        var rich = new RichTextBlock { TextWrapping = TextWrapping.Wrap, TextTrimming = TextTrimming.CharacterEllipsis, FontFamily = new FontFamily("Microsoft YaHei UI"),
-            FontWeight = weight, Foreground = foreground, IsTextSelectionEnabled = false, IsHitTestVisible = false };
+        else
+        {
+            var sb = new StringBuilder(template.Length);
+            bool allPlain = true;
+            foreach (var fragment in MathFragments(template, spans!))
+            {
+                if (fragment.Math is null) { sb.Append(fragment.Text); continue; }
+                if (TryFormatLinearSegmentsAsPlainText(fragment.Math, out string mapped)) sb.Append(mapped);
+                else { allPlain = false; break; }
+            }
+            if (allPlain) purePlainText = sb.ToString();
+        }
+
+        bool hasMultiParagraph = purePlainText is not null && purePlainText.ReplaceLineEndings("\n").Contains('\n');
+        if (purePlainText is not null && indent == 0 && !hasMultiParagraph)
+        {
+            var plain = new TextBlock
+            {
+                Text = purePlainText,
+                TextWrapping = TextWrapping.Wrap,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                FontFamily = ReadingFontFamily,
+                FontWeight = weight,
+                Foreground = foreground,
+                LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
+                IsHitTestVisible = false
+            };
+            if (textAlignment.HasValue) plain.TextAlignment = textAlignment.Value;
+            bool fitsPlain = FitAdaptive(plain, width, height, initial, minimum, (size, leading, _) =>
+            {
+                plain.FontSize = size;
+                plain.LineHeight = size * leading;
+            });
+            plain.Width = width; plain.Height = height;
+            return (plain, !fitsPlain);
+        }
+
+        var rich = new RichTextBlock
+        {
+            TextWrapping = TextWrapping.Wrap,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            FontFamily = ReadingFontFamily,
+            FontWeight = weight,
+            Foreground = foreground,
+            IsTextSelectionEnabled = false,
+            IsHitTestVisible = false
+        };
         if (textAlignment.HasValue) rich.TextAlignment = textAlignment.Value;
         var paragraph = AddParagraph(rich);
-        var pictures = new List<(Viewbox View, double Width, double Height)>();
-        IEnumerable<MathFragment> fragments = hasMath ? MathFragments(template, spans!) : [new MathFragment(Text(block, "translatedText"), null)];
+        var attachments = new List<ScaledAttachment>();
+        IEnumerable<MathFragment> fragments = hasMath
+            ? MathFragments(template, spans!)
+            : [new MathFragment(Text(block, "translatedText"), null)];
         foreach (var fragment in fragments)
         {
-            if (fragment.Math is null) { paragraph = AppendParagraphText(rich, paragraph, fragment.Text); continue; }
+            if (fragment.Math is null)
+            {
+                paragraph = AppendParagraphText(rich, paragraph, fragment.Text);
+                continue;
+            }
+            if (fragment.Math["segments"] is JsonArray { Count: > 0 } segments)
+            {
+                foreach (var seg in segments)
+                {
+                    string segText = Text(seg, "text");
+                    string script = Text(seg, "script");
+                    if (script is "" or "normal")
+                    {
+                        if (segText.Length > 0) paragraph.Inlines.Add(new Run { Text = segText });
+                    }
+                    else if (TryFormatUnicodeScript(segText, script, out string mapped))
+                    {
+                        paragraph.Inlines.Add(new Run { Text = mapped });
+                    }
+                    else
+                    {
+                        // Non-Unicode script (e.g. K_D, V_{max}): compact vector TextBlock shifted on baseline.
+                        bool isSup = script == "sup";
+                        var scriptBlock = new TextBlock
+                        {
+                            Text = segText,
+                            FontFamily = ReadingFontFamily,
+                            FontWeight = weight,
+                            Foreground = foreground,
+                            FontSize = initial * 0.72,
+                            LineHeight = initial * 0.80,
+                            LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
+                            IsHitTestVisible = false
+                        };
+                        attachments.Add(new ScaledAttachment(scriptBlock, 0, 0, IsScriptText: true, IsSup: isSup));
+                        paragraph.Inlines.Add(new InlineUIContainer { Child = scriptBlock });
+                    }
+                }
+                continue;
+            }
+
+            // Tier 3 genuine 2D math: prefer cached 288-DPI backend crop over low-DPI page preview.
+            string cropPath = Text(fragment.Math, "cropPath");
+            double? cropW = fragment.Math["cropWidth"]?.GetValue<double>();
+            double? cropH = fragment.Math["cropHeight"]?.GetValue<double>();
+            if (cropPath.Length > 0 && cropW is > 0 && cropH is > 0 && File.Exists(cropPath))
+            {
+                var img = new Image
+                {
+                    Source = new BitmapImage(new Uri(cropPath)),
+                    Stretch = Stretch.Uniform,
+                    Width = cropW.Value,
+                    Height = cropH.Value,
+                    IsHitTestVisible = false
+                };
+                attachments.Add(new ScaledAttachment(img, cropW.Value, cropH.Value, IsScriptText: false, IsSup: false));
+                paragraph.Inlines.Add(new InlineUIContainer { Child = img });
+                continue;
+            }
+
             if (fragment.Math["bbox"] is not JsonArray { Count: 4 } box)
             {
-                paragraph.Inlines.Add(new Run { Text = "$" + Text(fragment.Math, "latex") + "$" }); continue;
+                paragraph.Inlines.Add(new Run { Text = "$" + Text(fragment.Math, "latex") + "$" });
+                continue;
             }
-            // Parser bounds can meet glyph antialiasing or a formula's hat.
-            // Expand only the rendered crop; the declared formula bbox stays intact.
-            double left = Math.Max(0, box[0]!.GetValue<double>() - .75), top = Math.Max(0, box[1]!.GetValue<double>() - .75);
-            double cropWidth = Math.Min(pageWidth, box[2]!.GetValue<double>() + .75) - left, cropHeight = Math.Min(pageHeight, box[3]!.GetValue<double>() + .75) - top;
-            if (cropWidth <= 0 || cropHeight <= 0) { paragraph.Inlines.Add(new Run { Text = "$" + Text(fragment.Math, "latex") + "$" }); continue; }
-            var canvas = new Canvas { Width = cropWidth, Height = cropHeight, Clip = new RectangleGeometry { Rect = new Rect(0, 0, cropWidth, cropHeight) } };
+            double left = Math.Max(0, box[0]!.GetValue<double>() - .6), top = Math.Max(0, box[1]!.GetValue<double>() - .4);
+            double fallbackWidth = Math.Min(pageWidth, box[2]!.GetValue<double>() + .6) - left;
+            double fallbackHeight = Math.Min(pageHeight, box[3]!.GetValue<double>() + .4) - top;
+            if (fallbackWidth <= 0 || fallbackHeight <= 0)
+            {
+                paragraph.Inlines.Add(new Run { Text = "$" + Text(fragment.Math, "latex") + "$" });
+                continue;
+            }
+            var canvas = new Canvas { Width = fallbackWidth, Height = fallbackHeight, Clip = new RectangleGeometry { Rect = new Rect(0, 0, fallbackWidth, fallbackHeight) } };
             var original = new Image { Width = pageWidth, Height = pageHeight, Source = source, Stretch = Stretch.Fill };
             Canvas.SetLeft(original, -left); Canvas.SetTop(original, -top); canvas.Children.Add(original);
-            var picture = new Viewbox { Child = canvas, Stretch = Stretch.Uniform, Width = cropWidth, Height = cropHeight };
-            pictures.Add((picture, cropWidth, cropHeight));
+            var picture = new Viewbox { Child = canvas, Stretch = Stretch.Uniform, Width = fallbackWidth, Height = fallbackHeight };
+            attachments.Add(new ScaledAttachment(picture, fallbackWidth, fallbackHeight, IsScriptText: false, IsSup: false));
             paragraph.Inlines.Add(new InlineUIContainer { Child = picture });
         }
-        bool fits = FitContent(rich, width, height, initial, size =>
+
+        bool isTextProse = Text(block, "kind") == "text";
+        bool has2DCrops = attachments.Any(a => !a.IsScriptText);
+        bool fits = FitAdaptive(rich, width, height, initial, minimum, (size, leading, paraGap) =>
         {
             rich.FontSize = size;
-            // With attachments WinUI measures the full height of each inline Viewbox.
-            if (!hasMath) rich.LineHeight = size * 1.15;
+            rich.LineHeight = size * leading;
+            rich.LineStackingStrategy = has2DCrops ? LineStackingStrategy.MaxHeight : LineStackingStrategy.BlockLineHeight;
             rich.TextIndent = indent * size / reference;
-            foreach (var picture in pictures) { picture.View.Width = picture.Width * size / reference; picture.View.Height = picture.Height * size / reference; }
-        }, minimum);
+            int blockCount = rich.Blocks.Count;
+            double gap = isTextProse && blockCount > 1 ? size * paraGap : 0;
+            for (int i = 0; i < blockCount; i++)
+            {
+                if (rich.Blocks[i] is Paragraph p)
+                    p.Margin = new Thickness(0, 0, 0, i + 1 < blockCount ? gap : 0);
+            }
+            foreach (var item in attachments)
+            {
+                if (item.IsScriptText && item.Element is TextBlock tb)
+                {
+                    tb.FontSize = size * 0.72;
+                    tb.LineHeight = size * 0.80;
+                    double shift = item.IsSup ? -size * 0.24 : size * 0.14;
+                    tb.RenderTransform = new TranslateTransform { Y = shift };
+                    tb.Margin = new Thickness(0, 0, 0, item.IsSup ? 0 : -size * 0.10);
+                }
+                else
+                {
+                    double scaledW = item.BaseWidth * size / reference;
+                    double scaledH = item.BaseHeight * size / reference;
+                    item.Element.Width = scaledW;
+                    item.Element.Height = scaledH;
+                    double descent = Math.Max(0, (scaledH - size * 0.72) * 0.5);
+                    item.Element.Margin = new Thickness(0, 0, 0, -descent);
+                    item.Element.RenderTransform = new TranslateTransform { Y = descent };
+                }
+            }
+        });
         rich.Width = width; rich.Height = height;
         return (rich, !fits);
     }

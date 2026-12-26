@@ -20,6 +20,7 @@ import pymupdf
 
 from reading_background import (_rect, add_page_background, glyph_owners, remove_text, source_bold,
                                 spans_in, translated_blocks, visible_glyphs)
+from reading_formulas import linear_math_html
 from reading_layout import estimated_font_size
 from reading_outlines import clear_outlines, outline_colors
 from structured_reading import ReadingError, load_reading
@@ -47,11 +48,15 @@ def _center(rect):
 
 
 def _formula_images(page, block, archive, block_index):
-    """Give Story the actual crops so its line boxes include each formula's full height."""
+    """Give Story raster crops only for complex 2D formulas; linear notation stays vector HTML."""
     images, area, origin = {}, pymupdf.Rect(0, 0, page.rect.width, page.rect.height), page.rect.tl
     for formula in block.get("inlineMath", []):
-        box = _rect(formula.get("bbox")) if isinstance(formula, dict) else None
-        if box is None or not isinstance(formula.get("token"), str) or not formula["token"]:
+        if not isinstance(formula, dict) or not isinstance(formula.get("token"), str) or not formula["token"]:
+            continue
+        if linear_math_html(formula.get("latex", "")) is not None:
+            continue
+        box = _rect(formula.get("bbox"))
+        if box is None:
             continue
         rect = (box + (-.75, -.75, .75, .75)) & area
         if rect.is_empty:
@@ -76,6 +81,8 @@ def _body(block, images):
     for piece in re.split("(" + "|".join(map(re.escape, formulas)) + ")", template):
         if piece not in formulas:
             parts.append(text(piece))
+        elif (vector_html := linear_math_html(formulas[piece].get("latex", ""))) is not None:
+            parts.append(vector_html)
         elif piece in images:
             filename, width, height = images[piece]
             parts.append(f'<img src="{filename}" style="width:{width:.3f}pt;height:{height:.3f}pt">')
@@ -91,22 +98,24 @@ def _embolden(page):
     for xref in page.get_contents():
         stream = doc.xref_stream(xref).replace(b"BT\n", b"BT\n2 Tr 1 j\n")
         stream = re.sub(rb"(?m)^([\d.]+ [\d.]+ [\d.]+) rg$", rb"\1 rg \1 RG", stream)
-        # The stroke follows the fitted font size and the source foreground colour.
-        stream = re.sub(rb"/\w+ ([\d.]+) Tf", lambda m: m[0] + f" {float(m[1]) * .035:.3f} w".encode(), stream)
+        # Keep synthetic stroke light (2.0% em) so CJK counters stay clean.
+        stream = re.sub(rb"/\w+ ([\d.]+) Tf", lambda m: m[0] + f" {float(m[1]) * .020:.3f} w".encode(), stream)
         doc.update_stream(xref, stream)
 
 
-def _css(block, size, background, indent, alignment):
+def _css(block, size, background, indent, alignment, *, line_height=1.28, paragraph_gap=0.16):
     color = _color(block.get("foregroundColor"))
     if color is None:
         # Reader rule: light text on a dark filled region, otherwise black.
         rgb = background or [255, 255, 255]
         color = [255] * 3 if rgb[0] * .299 + rgb[1] * .587 + rgb[2] * .114 < 128 else [0] * 3
-    line_height = 1.35 if block.get("inlineMath") else 1.15
     alignment_style = f"text-align: {alignment}; " if alignment else ""
-    return (f"body {{margin: 0; padding: 0; font-family: sans-serif; line-height: {line_height}; "
+    margin_bottom = f"{paragraph_gap:.2f}em" if paragraph_gap > 0 else "0"
+    return (f"body {{margin: 0; padding: 0; font-family: sans-serif; line-height: {line_height:.2f}; "
             f"{alignment_style}font-size: {size:.2f}pt; color: rgb({color[0]}, {color[1]}, {color[2]})}}"
-            f" p {{margin: 0; text-indent: {indent:.3f}pt}}")
+            f" p {{margin: 0 0 {margin_bottom} 0; text-indent: {indent:.3f}pt}}"
+            f" p:last-child {{margin-bottom: 0}}"
+            f" sub, sup {{font-size: 72%; line-height: 0}}")
 
 
 def _start_size(block, glyphs):
@@ -199,27 +208,39 @@ def translate_page(document, index, page_result, keep, outlines=()):
             bold = source_bold(chars)
         if bold is None:
             bold = block["kind"] == "heading"
+        # Restrict synthetic bold stroke to headings and short single-line labels.
+        src_trimmed = str(block.get("sourceText", "")).strip()
+        use_bold = block["kind"] == "heading" or (bool(bold) and len(src_trimmed) < 80 and "\n" not in src_trimmed)
         indent = block.get("firstLineIndent", 0)
         body = _body(block, images)
-        if indent:
+        if indent or "<br>" in body:
             body = "<p>" + body.replace("<br>", "</p><p>") + "</p>"
         # Clearing, source font measurement and fills use the original glyph box.
         right = page_result.get("layoutRightEdges", {}).get(block["id"], rect.x1)
-        layout = pymupdf.Rect(rect.x0, rect.y0, right, rect.y1)
+        bottom = page_result.get("layoutBottomEdges", {}).get(block["id"], rect.y1)
+        layout = pymupdf.Rect(rect.x0, rect.y0, max(rect.x1, right), max(rect.y1, bottom))
         alignment = None
         if cell := page_result.get("cellLayouts", {}).get(block["id"]):
-            layout.x0, layout.x1, alignment = cell["left"], cell["right"], cell["alignment"]
-        items[bold].append((layout, body, _css(block, size, background, indent, alignment)))
+            layout.x0, layout.x1, layout.y1, alignment = cell["left"], cell["right"], rect.y1, cell["alignment"]
+        css_preferred = _css(block, size, background, indent, alignment, line_height=1.28, paragraph_gap=0.16)
+        css_compact = _css(block, size, background, indent, alignment, line_height=1.18, paragraph_gap=0.0)
+        items[use_bold].append((layout, body, css_preferred, css_compact))
     buffer = io.BytesIO()
     writer = pymupdf.DocumentWriter(buffer)
     weights = [bold for bold in items if items[bold]]
     for bold in weights:
         device = writer.begin_page(area)
-        for rect, body, css in items[bold]:
-            story = pymupdf.Story(body, user_css=css, archive=archive)
+        for rect, body, css_preferred, css_compact in items[bold]:
+            story = pymupdf.Story(body, user_css=css_preferred, archive=archive)
             # Fit each complete passage and its actual formula images into its region.
             fit = story.fit_scale(pymupdf.Rect(0, 0, rect.width, rect.height), scale_min=1)
             scale = 1 / fit.parameter
+            if scale < 0.94:
+                compact_story = pymupdf.Story(body, user_css=css_compact, archive=archive)
+                compact_fit = compact_story.fit_scale(pymupdf.Rect(0, 0, rect.width, rect.height), scale_min=1)
+                compact_scale = 1 / compact_fit.parameter
+                if compact_scale > scale:
+                    story, scale = compact_story, compact_scale
             story.draw(device, pymupdf.Matrix(scale, 0, 0, scale, rect.x0, rect.y0))
         writer.end_page()
     writer.close()
@@ -262,7 +283,7 @@ async def _checkpoint():
     await asyncio.sleep(0.01)
 
 
-def _copy_links(target_page, source_page, x_offset: float, clip_rect: pymupdf.Rect):
+def _copy_links(target_page, source_page, x_offset: float, clip_rect: pymupdf.Rect, page_widths=None):
     for raw_link in source_page.get_links():
         link = {k: v for k, v in raw_link.items() if k not in ("xref", "id")}
         from_rect = link.get("from")
@@ -273,8 +294,12 @@ def _copy_links(target_page, source_page, x_offset: float, clip_rect: pymupdf.Re
         if shifted.is_empty:
             continue
         link["from"] = shifted
-        if isinstance(link.get("to"), pymupdf.Point) and x_offset:
-            link["to"] = pymupdf.Point(link["to"].x + x_offset, link["to"].y)
+        if link.get("kind") == pymupdf.LINK_GOTO and isinstance(link.get("to"), pymupdf.Point) and x_offset:
+            target_idx = link.get("page")
+            dest_offset = (page_widths[target_idx]
+                           if page_widths and isinstance(target_idx, int) and 0 <= target_idx < len(page_widths)
+                           else x_offset)
+            link["to"] = pymupdf.Point(link["to"].x + dest_offset, link["to"].y)
         try:
             target_page.insert_link(link)
         except Exception:
@@ -285,16 +310,26 @@ def _build_side_by_side(data: bytes, work: pymupdf.Document, count: int) -> pymu
     """Create a 2-up landscape vector PDF placing original on the left and translated on the right."""
     result = pymupdf.open()
     with pymupdf.open(stream=data, filetype="pdf") as orig:
+        widths = []
+        heights = []
         for idx in range(count):
             w, h = orig[idx].rect.width, orig[idx].rect.height
-            spread = result.new_page(width=w * 2, height=h)
+            widths.append(w)
+            heights.append(h)
+            result.new_page(width=w * 2, height=h)
+        for idx in range(count):
+            w, h = widths[idx], heights[idx]
+            spread = result[idx]
             left_rect = pymupdf.Rect(0, 0, w, h)
             right_rect = pymupdf.Rect(w, 0, w * 2, h)
             spread.show_pdf_page(left_rect, orig, idx)
             spread.show_pdf_page(right_rect, work, idx)
             spread.draw_line(pymupdf.Point(w, 0), pymupdf.Point(w, h), color=(0.84, 0.84, 0.84), width=0.5)
-            _copy_links(spread, orig[idx], 0.0, left_rect)
-            _copy_links(spread, work[idx], w, right_rect)
+        for idx in range(count):
+            w, h = widths[idx], heights[idx]
+            spread = result[idx]
+            _copy_links(spread, orig[idx], 0.0, pymupdf.Rect(0, 0, w, h), widths)
+            _copy_links(spread, work[idx], w, pymupdf.Rect(w, 0, w * 2, h), widths)
         toc = orig.get_toc(simple=True)
         if toc:
             try:
@@ -302,6 +337,70 @@ def _build_side_by_side(data: bytes, work: pymupdf.Document, count: int) -> pymu
             except Exception:
                 pass
     return result
+
+
+def _semantic_signature(doc: pymupdf.Document):
+    """Capture structural/navigation invariants that multi-pass garbage collection must preserve."""
+    page_count = doc.page_count
+    distinct_pages = len({doc[i].xref for i in range(page_count)})
+    geometries = [(round(doc[i].rect.width, 2), round(doc[i].rect.height, 2), doc[i].rotation)
+                  for i in range(page_count)]
+    links = [
+        sorted((lnk.get("kind"), lnk.get("page", -1), lnk.get("uri", "")) for lnk in doc[i].get_links())
+        for i in range(page_count)
+    ]
+    toc = doc.get_toc(simple=True)
+    return (page_count, distinct_pages, geometries, links, toc)
+
+
+def _has_duplicate_streams(doc: pymupdf.Document) -> bool:
+    """Detect remaining byte-identical raw streams across xrefs (e.g. multi-level image/font DAGs)."""
+    seen = set()
+    for xref in range(1, doc.xref_length()):
+        if not doc.xref_is_stream(xref):
+            continue
+        raw = doc.xref_stream_raw(xref)
+        if not raw:
+            continue
+        key = (doc.xref_get_key(xref, "Subtype"), len(raw), hashlib.md5(raw).digest())
+        if key in seen:
+            return True
+        seen.add(key)
+    return False
+
+
+async def _save_compacted_pdf(result: pymupdf.Document, temporary: str, expected: int, checkpoint):
+    """Run bounded multi-pass garbage=4 compaction in memory with semantic validation."""
+    result.subset_fonts()
+    best_bytes = result.tobytes(garbage=4, deflate=True)
+    with pymupdf.open(stream=best_bytes, filetype="pdf") as base_doc:
+        if base_doc.page_count != expected or base_doc.needs_pass:
+            raise ReadingError("导出的 PDF 未通过页数校验，请重试。")
+        base_sig = _semantic_signature(base_doc)
+        cur_xrefs = base_doc.xref_length()
+        has_dups = _has_duplicate_streams(base_doc)
+    # Up to 3 extra passes (4 total): handles /Metadata (pass 2), /ColorSpace -> /Indexed or /ICCBased (pass 3),
+    # and 4-level Type0 CJK font trees across pages (pass 3-4) without using clean=True.
+    for _ in range(3):
+        if not has_dups:
+            break
+        await checkpoint()
+        with pymupdf.open(stream=best_bytes, filetype="pdf") as cur_doc:
+            cand_bytes = cur_doc.tobytes(garbage=4, deflate=True)
+        with pymupdf.open(stream=cand_bytes, filetype="pdf") as cand_doc:
+            if cand_doc.page_count != expected or cand_doc.needs_pass:
+                break
+            if _semantic_signature(cand_doc) != base_sig:
+                break
+            cand_xrefs = cand_doc.xref_length()
+            if len(cand_bytes) > len(best_bytes):
+                break
+            if cand_xrefs >= cur_xrefs and len(cand_bytes) >= len(best_bytes):
+                break
+            best_bytes = cand_bytes
+            cur_xrefs = cand_xrefs
+            has_dups = _has_duplicate_streams(cand_doc)
+    Path(temporary).write_bytes(best_bytes)
 
 
 async def export(request, events):
@@ -353,9 +452,11 @@ async def export(request, events):
             events.emit("stage", stage="save", progress=0.9, message="正在保存导出 PDF。")
             if request["kind"] == "bilingual":
                 result = pymupdf.open(stream=data, filetype="pdf")
-                # Insert from the end so earlier positions stay valid; original pages keep their links.
-                for number in reversed(selected):
-                    result.insert_pdf(work, from_page=number - 1, to_page=number - 1, start_at=number)
+                # Insert from the end so earlier positions stay valid; reuse graft map until final insertion.
+                order = sorted(selected, reverse=True)
+                for idx, number in enumerate(order):
+                    result.insert_pdf(work, from_page=number - 1, to_page=number - 1, start_at=number,
+                                      final=int(idx == len(order) - 1))
             elif request["kind"] == "bilingual_side_by_side":
                 result = _build_side_by_side(data, work, count)
             else:
@@ -368,8 +469,7 @@ async def export(request, events):
             descriptor, temporary = tempfile.mkstemp(prefix=".pagebridge-export-", suffix=".pdf", dir=output.parent)
             os.close(descriptor)
             try:
-                result.subset_fonts()
-                result.save(temporary, garbage=4, deflate=True)
+                await _save_compacted_pdf(result, temporary, expected, _checkpoint)
             finally:
                 if result is not work:
                     result.close()
