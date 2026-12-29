@@ -201,9 +201,15 @@
                     "native_table",
                     "table_cell",
                     "table_caption",
-                    "table_footnote"
+                    "table_footnote",
+                    "figure_caption",
+                    "figure_footnote"
                   ],
                   "description": "native_text is a positioned source passage recovered outside the parser's text regions. native_table keeps native values and grid. table_cell is a separately positioned native label."
+                },
+                "continuesPrev": {
+                  "type": "boolean",
+                  "description": "True when this prose block continues a sentence from the preceding column or page."
                 },
                 "sourceBold": {
                   "type": "boolean",

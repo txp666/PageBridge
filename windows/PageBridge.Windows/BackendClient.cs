@@ -289,13 +289,14 @@ public sealed class BackendClient : IDisposable
 
     /// Asks the engine for candidate glossary terms of one document; nothing is saved.
     public async Task<JsonArray> SuggestTermsAsync(string documentId, string serviceId, string? glossaryId,
-        Func<JsonObject, Task> onEvent, CancellationToken cancellationToken = default)
+        Func<JsonObject, Task> onEvent, CancellationToken cancellationToken = default, int? limit = null)
     {
         var request = new JsonObject
         {
             ["action"] = "suggest_terms", ["dataRoot"] = DataRoot,
             ["document_id"] = documentId, ["service_id"] = serviceId, ["glossary_id"] = glossaryId
         };
+        if (limit.HasValue) request["limit"] = limit.Value;
         JsonObject result = await RunJobAsync(request, "提取术语", onEvent, cancellationToken).ConfigureAwait(false);
         return result["terms"] as JsonArray is { } terms ? (JsonArray)terms.DeepClone() : new JsonArray();
     }

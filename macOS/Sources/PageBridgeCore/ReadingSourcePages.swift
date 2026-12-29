@@ -33,17 +33,23 @@ public final class ReadingSourcePage: @unchecked Sendable {
     public let size: CGSize
     public let backgroundImage: NSImage?
     public let fontSizes: [String: CGFloat]
+    public let fontBolds: [String: Bool]
+    public let lineHeightRatios: [String: CGFloat]
     public let mathCrops: [String: [String: StructuredReadingInlineImage]]
     public let bottomEdges: [String: CGFloat]
 
     init(request: ReadingPageRequest, image: NSImage, size: CGSize, background: NSImage?,
-         fontSizes: [String: CGFloat], mathCrops: [String: [String: StructuredReadingInlineImage]] = [:],
+         fontSizes: [String: CGFloat], fontBolds: [String: Bool] = [:],
+         lineHeightRatios: [String: CGFloat] = [:],
+         mathCrops: [String: [String: StructuredReadingInlineImage]] = [:],
          bottomEdges: [String: CGFloat] = [:]) {
         self.request = request
         self.image = image
         self.size = size
         self.backgroundImage = background
         self.fontSizes = fontSizes
+        self.fontBolds = fontBolds
+        self.lineHeightRatios = lineHeightRatios
         self.mathCrops = mathCrops
         self.bottomEdges = bottomEdges
     }
@@ -82,10 +88,15 @@ public actor ReadingSourcePages {
             image = page.thumbnail(of: CGSize(width: size.width * scale, height: size.height * scale), for: .cropBox)
         }
         var sizes: [String: CGFloat] = [:]
+        var bolds: [String: Bool] = [:]
+        var lineRatios: [String: CGFloat] = [:]
         var crops: [String: [String: StructuredReadingInlineImage]] = [:]
         for block in blocks {
             guard !Task.isCancelled else { return nil }
-            sizes[block.id] = fontSize(for: block, on: page)
+            let metrics = fontMetrics(for: block, on: page)
+            if let sz = metrics.size { sizes[block.id] = sz }
+            if let b = metrics.bold { bolds[block.id] = b }
+            if let ratio = metrics.lineHeightRatio { lineRatios[block.id] = ratio }
             if (block.inlineMath ?? []).contains(where: { !StructuredReadingLinearMath.isLinear($0.latex) }) {
                 crops[block.id] = StructuredReadingMathImages.crops(for: block, image: image, pageSize: size)
             }
@@ -99,7 +110,8 @@ public actor ReadingSourcePages {
             bottomEdges = [:]
         }
         let result = ReadingSourcePage(request: request, image: image, size: size, background: background,
-                                       fontSizes: sizes, mathCrops: crops, bottomEdges: bottomEdges)
+                                       fontSizes: sizes, fontBolds: bolds, lineHeightRatios: lineRatios,
+                                       mathCrops: crops, bottomEdges: bottomEdges)
         func bytes(_ image: NSImage) -> Int {
             image.representations.reduce(0) { $0 + max(0, $1.pixelsWide) * max(0, $1.pixelsHigh) * 4 }
         }
@@ -108,28 +120,80 @@ public actor ReadingSourcePages {
         return result
     }
 
-    private func fontSize(for block: StructuredReadingBlock, on page: PDFPage) -> CGFloat? {
+    private static let fontTokenRegex = try! NSRegularExpression(pattern: "[A-Z]+(?=[A-Z][a-z]|\\d|$)|[A-Z]?[a-z]+|\\d+")
+
+    private static func fontTokens(in value: String) -> Set<String> {
+        let ns = value as NSString
+        return Set(fontTokenRegex.matches(in: value, range: NSRange(location: 0, length: ns.length))
+            .map { ns.substring(with: $0.range).lowercased() })
+    }
+
+    private static func explicitFontBold(_ font: NSFont) -> Bool? {
+        if font.fontDescriptor.symbolicTraits.contains(.bold) { return true }
+        let base = font.fontName.split(separator: "+").last.map(String.init) ?? font.fontName
+        let lowered = base.lowercased()
+        if ["bold", "heavy", "black", "demi"].contains(where: { lowered.contains($0) }) { return true }
+        let allTokens = fontTokens(in: base)
+        if !allTokens.isDisjoint(with: ["bd", "boldmt", "semibold", "demibold", "extrabold", "ultrabold"]) { return true }
+        if !allTokens.isDisjoint(with: ["regular", "light", "thin", "normal", "medium"]) { return false }
+        if let sep = base.firstIndex(where: { $0 == "-" || $0 == "," || $0 == "_" }) {
+            let suffix = String(base[base.index(after: sep)...])
+            if !fontTokens(in: suffix).isDisjoint(with: ["roman", "book"]) { return false }
+        }
+        return nil
+    }
+
+    private func fontMetrics(for block: StructuredReadingBlock, on page: PDFPage) -> (size: CGFloat?, bold: Bool?, lineHeightRatio: CGFloat?) {
         guard ["text", "heading", "list"].contains(block.kind),
-              let box = block.bbox, box.count == 4, page.rotation % 360 == 0 else { return nil }
+              let box = block.bbox, box.count == 4, page.rotation % 360 == 0 else { return (nil, nil, nil) }
         let crop = page.bounds(for: .cropBox)
         let rect = CGRect(x: crop.minX + box[0], y: crop.maxY - box[3], width: box[2] - box[0], height: box[3] - box[1])
             .intersection(crop)
-        guard let text = page.selection(for: rect)?.attributedString else { return nil }
+        guard let selection = page.selection(for: rect),
+              let text = selection.attributedString else { return (nil, nil, nil) }
         var sizes: [(CGFloat, Int)] = []
+        var boldWeight = 0, regularWeight = 0
         text.enumerateAttribute(.font, in: NSRange(location: 0, length: text.length)) { value, range, _ in
             if let font = value as? NSFont, font.pointSize.isFinite, font.pointSize > 0 {
                 sizes.append((font.pointSize, range.length))
+                if let isBold = Self.explicitFontBold(font) {
+                    if isBold { boldWeight += range.length } else { regularWeight += range.length }
+                }
             }
         }
-        guard !sizes.isEmpty else { return nil }
+        guard !sizes.isEmpty else { return (nil, nil, nil) }
         sizes.sort { $0.0 < $1.0 }
-        let middle = sizes.reduce(0) { $0 + $1.1 } / 2
+        let totalLength = sizes.reduce(0) { $0 + $1.1 }
+        let middle = totalLength / 2
         var count = 0
+        var medianSize: CGFloat?
         for (size, length) in sizes {
             count += length
-            if count > middle { return size }
+            if count > middle { medianSize = size; break }
         }
-        return nil
+        let votedLength = boldWeight + regularWeight
+        let bold: Bool? = (votedLength > 0 && votedLength * 2 >= totalLength) ? (boldWeight > regularWeight) : nil
+        var lineRatio: CGFloat?
+        if let med = medianSize, med > 0 {
+            let lineYs = selection.selectionsByLine()
+                .map { $0.bounds(for: page).midY }
+                .sorted(by: >)
+            if lineYs.count >= 3 {
+                var clustered: [CGFloat] = []
+                for y in lineYs {
+                    if let last = clustered.last, last - y <= 0.35 * med { continue }
+                    clustered.append(y)
+                }
+                let deltas = zip(clustered, clustered.dropFirst())
+                    .map { $0 - $1 }
+                    .filter { $0 >= 0.95 * med && $0 <= 2.0 * med }
+                    .sorted()
+                if deltas.count >= 2 {
+                    lineRatio = deltas[deltas.count / 2] / med
+                }
+            }
+        }
+        return (medianSize, bold, lineRatio)
     }
 
     /// Retroactively measure verified clear vertical slack below blocks from the prepared background CGImage.

@@ -593,6 +593,61 @@ class ReadingExportTests(unittest.TestCase):
         self.assertEqual(linear_math_html(r"\scriptstyle \partial V _ { \mathsf { d d } }"), "∂V<sub>dd</sub>")
         self.assertIsNone(parse_linear_math(r"\frac{a}{b}"))
 
+    def test_cjk_body_uses_airy_145x_leading_and_steps_down_at_full_size_before_shrinking(self):
+        from reading_background import explicit_font_weight
+
+        self.assertIs(explicit_font_weight("CILMOA+CaeciliaLTStd-Roman"), False)
+        self.assertIs(explicit_font_weight("CILNBB+CaeciliaLTStd-Bold"), True)
+        self.assertIs(explicit_font_weight("TimesNewRomanPS-BdMT"), True)
+        self.assertIs(explicit_font_weight("TimesNewRomanPS-BoldMT"), True)
+        self.assertIs(explicit_font_weight("Times-Roman"), False)
+        self.assertIsNone(explicit_font_weight("TimesNewRomanPSMT"))
+        self.assertIsNone(explicit_font_weight("AGFCJN+AdvP41461E"))
+
+        # COP2-sized 2-column box (233 x 300 pt) at 7.5 pt should get ~10.88 pt baseline pitch (1.45x).
+        source = self.root / "cop2-like.pdf"
+        with pymupdf.open() as pdf:
+            page = pdf.new_page(width=350, height=400)
+            for row in range(28):
+                page.insert_text((50, 40 + row * 10.46), "average sequencing depth was x 300-500 and mapping rate", fontsize=7.5)
+            pdf.save(source)
+        zh_text = ("平均测序深度为300至500倍，COP16和COP2与PAO1基因组的总比对率分别为96.65%和89.24%。" * 6)
+        reading = draft(source, {1: [{
+            "kind": "text", "bbox": [50, 32, 283, 333], "sourceText": "average sequencing depth " * 25,
+            "status": "translated", "translatedText": zh_text, "sourceBold": True,  # stale v0.8.0 bold must be ignored
+        }]}, self.root)
+        output = self.root / "cop2-like-out.pdf"
+        export(source, reading, output, "translated")
+        with pymupdf.open(output) as pdf:
+            lines = [ln for b in pdf[0].get_text("dict")["blocks"] if b["type"] == 0 for ln in b["lines"]
+                     if any(CHINESE.search(s["text"]) for s in ln["spans"])]
+            ys = sorted(ln["spans"][0]["origin"][1] for ln in lines)
+            sizes = [ln["spans"][0]["size"] for ln in lines]
+            deltas = [b - a for a, b in zip(ys, ys[1:]) if b - a > 1.0]
+            self.assertGreaterEqual(len(deltas), 4)
+            self.assertAlmostEqual(sizes[0], 7.5, delta=0.05)
+            self.assertGreaterEqual(min(deltas), 10.6)
+            # Stale sourceBold on long prose must not emit synthetic 2 Tr emboldening.
+            raw = b"".join(pdf.xref_stream(x) or b"" for x in pdf[0].get_contents())
+            for x in pdf[0].get_xobjects():
+                raw += pdf.xref_stream(x[0]) or b""
+            self.assertEqual(raw.count(b"2 Tr"), 0)
+
+        # Tighter box where 1.45x overflows slightly must step down to 1.34x/1.18x at full 7.5 pt instead of shrinking.
+        archive = pymupdf.Archive()
+        tight_tiers = [
+            reading_export._css({}, 7.5, [255, 255, 255], 0, None, line_height=1.45, paragraph_gap=0.20),
+            reading_export._css({}, 7.5, [255, 255, 255], 0, None, line_height=1.34, paragraph_gap=0.12),
+            reading_export._css({}, 7.5, [255, 255, 255], 0, None, line_height=1.18, paragraph_gap=0.02),
+        ]
+        # Tighter box (84 pt) where Tier 1 (1.45x) genuinely overflows must step down at full 7.5 pt instead of shrinking.
+        sample_body = "平均测序深度分析显示该菌株具有显著的基因表达差异。" * 7
+        tight_box = pymupdf.Rect(0, 0, 180, 84)
+        tier1_fit = pymupdf.Story(sample_body, user_css=tight_tiers[0], archive=archive).fit_scale(tight_box, scale_min=1)
+        self.assertGreater(tier1_fit.parameter, 1.001)
+        _, scale = reading_export._fit_story(sample_body, archive, tight_box, tight_tiers)
+        self.assertAlmostEqual(scale, 1.0, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()

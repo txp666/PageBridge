@@ -43,6 +43,7 @@ struct ReadingMathText: NSViewRepresentable {
             in: CGSize(width: width, height: .greatestFiniteMagnitude), preferredFontSize: displayFontSize, heading: false,
             template: template, formulas: formulas,
             inlineImages: crops, referenceFontSize: preferredFontSize, firstLineIndent: useSourceText ? 0 : (block.firstLineIndent ?? 0),
-            sourceBold: block.sourceBold, sourceTextLength: block.sourceText.count, sourceType: block.sourceType)
+            sourceBold: useSourceText ? false : block.sourceBold, sourceTextLength: block.sourceText.count, sourceType: block.sourceType,
+            sourceText: block.sourceText, isList: block.kind == "list")
     }
 }

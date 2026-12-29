@@ -588,6 +588,22 @@ public final class StructuredReadingTextLayout {
         self.overflows = overflows
     }
 
+    private static func hasCJK(_ text: String) -> Bool {
+        text.unicodeScalars.contains { s in
+            (0x3040...0x30FF).contains(s.value) || (0x3400...0x9FFF).contains(s.value) || (0xAC00...0xD7AF).contains(s.value)
+        }
+    }
+
+    private static func isMostlyLatin(_ text: String?) -> Bool {
+        guard let text, !text.isEmpty, !hasCJK(text) else { return false }
+        var latin = 0
+        for s in text.unicodeScalars where (65...90).contains(s.value) || (97...122).contains(s.value) {
+            latin += 1
+            if latin >= 8 { return true }
+        }
+        return false
+    }
+
     public static func fit(text: String, in bounds: CGSize, preferredFontSize: CGFloat, heading: Bool,
                            backgroundColor: [Double]? = nil, foregroundColor: [Double]? = nil, template: String? = nil,
                            formulas: [StructuredReadingInlineMath] = [],
@@ -595,9 +611,23 @@ public final class StructuredReadingTextLayout {
                            referenceFontSize: CGFloat? = nil, minimumFontSize: CGFloat = 8,
                            firstLineIndent: CGFloat = 0, sourceBold: Bool? = nil,
                            alignment: StructuredReadingCellLayout.Alignment? = nil,
-                           sourceTextLength: Int? = nil, sourceType: String? = nil) -> StructuredReadingTextLayout {
+                           sourceTextLength: Int? = nil, sourceType: String? = nil,
+                           sourceText: String? = nil, sourceLineHeightRatio: CGFloat? = nil,
+                           isList: Bool = false) -> StructuredReadingTextLayout {
         let minimum = max(5, min(minimumFontSize, preferredFontSize * 0.85))
-        let maximum = max(minimum, preferredFontSize)
+        let isCJK = hasCJK(text)
+        let isCaption = ["figure_caption", "figure_footnote", "table_caption", "table_footnote"].contains(sourceType ?? "")
+        let trimmedSource = (sourceText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let boundedHeight = bounds.height.isFinite && bounds.height <= 10_000
+        let opticalPreferred: CGFloat
+        if boundedHeight && isCJK && !heading && !isList && sourceType != "table_cell" && !isCaption && preferredFontSize > 8.5
+            && trimmedSource.count >= 60 && isMostlyLatin(trimmedSource) {
+            let factor = max(0.96, 1.0 - 0.02 * (preferredFontSize - 8.5))
+            opticalPreferred = max(5.0, preferredFontSize * factor)
+        } else {
+            opticalPreferred = preferredFontSize
+        }
+        let maximum = max(minimum, opticalPreferred)
         let rgb = backgroundColor?.count == 3 ? backgroundColor! : [255, 255, 255]
         let brightness = rgb[0] * 0.299 + rgb[1] * 0.587 + rgb[2] * 0.114
         let foreground: NSColor
@@ -610,8 +640,16 @@ public final class StructuredReadingTextLayout {
         if heading {
             weight = .semibold
         } else if sourceBold == true {
-            let isShort = (sourceTextLength.map { $0 < 80 } ?? (text.count < 80)) && !text.contains("\n")
-            weight = (isShort || sourceType == "table_cell") ? .semibold : .regular
+            if sourceType == "table_cell" {
+                weight = .semibold
+            } else if isCaption || isList {
+                weight = .regular
+            } else {
+                let trimmed = (sourceText ?? text).trimmingCharacters(in: .whitespacesAndNewlines)
+                let charLen = sourceText != nil ? trimmed.count : (sourceTextLength ?? trimmed.count)
+                let endsSentence = trimmed.last.map { [".", "?", "!", "。", "？", "！"].contains($0) } ?? false
+                weight = (charLen > 0 && charLen < 48 && !trimmed.contains("\n") && !endsSentence) ? .semibold : .regular
+            }
         } else {
             weight = .regular
         }
@@ -645,21 +683,36 @@ public final class StructuredReadingTextLayout {
 
         // Unconstrained height (e.g. popover full-text reader): use comfortable reading leading directly.
         if !bounds.height.isFinite || bounds.height > 10_000 {
-            return makeLayout(maximum, leading: 1.35, paraGap: 0.25)
+            return makeLayout(maximum, leading: isCJK ? 1.46 : 1.35, paraGap: 0.25)
         }
 
-        let preferredFull = makeLayout(maximum, leading: 1.28, paraGap: 0.18)
-        if fits(preferredFull) { return preferredFull }
-        let compactFull = makeLayout(maximum, leading: 1.18, paraGap: 0.06)
-        if fits(compactFull) { return compactFull }
+        let tiers: [(CGFloat, CGFloat)]
+        if sourceType == "table_cell" {
+            tiers = [(1.22, 0.0), (1.16, 0.0)]
+        } else if heading {
+            tiers = [(1.28, 0.0), (1.18, 0.0)]
+        } else if isCJK {
+            let tier1 = min(1.50, max(1.45, (sourceLineHeightRatio ?? 0) + 0.04))
+            let gap1: CGFloat = (isCaption || isList) ? 0.14 : 0.20
+            tiers = [(tier1, gap1), (1.34, 0.12), (1.18, 0.02)]
+        } else {
+            tiers = [(1.30, 0.16), (1.18, 0.04)]
+        }
 
-        let prefBest = bestFor(leading: 1.28, paraGap: 0.18)
-        let compBest = bestFor(leading: 1.18, paraGap: 0.06)
+        for (leading, paraGap) in tiers {
+            let full = makeLayout(maximum, leading: leading, paraGap: paraGap)
+            if fits(full) { return full }
+        }
+
+        let balanced = tiers.count >= 2 ? tiers[tiers.count - 2] : tiers[0]
+        let compact = tiers[tiers.count - 1]
+        let prefBest = bestFor(leading: balanced.0, paraGap: balanced.1)
+        let compBest = bestFor(leading: compact.0, paraGap: compact.1)
         if !prefBest.overflows && (compBest.overflows || prefBest.fontSize >= compBest.fontSize * 0.95) {
             return prefBest
         }
         if !compBest.overflows { return compBest }
-        return bestFor(leading: 1.18, paraGap: 0)
+        return bestFor(leading: compact.0, paraGap: 0)
     }
 
     @MainActor
@@ -678,14 +731,17 @@ public final class StructuredReadingTextLayout {
                                  referenceFontSize: CGFloat? = nil, minimumFontSize: CGFloat = 8,
                                  firstLineIndent: CGFloat = 0, sourceBold: Bool? = nil,
                                  alignment: StructuredReadingCellLayout.Alignment? = nil,
-                                 sourceTextLength: Int? = nil, sourceType: String? = nil) -> StructuredReadingTextLayout {
+                                 sourceTextLength: Int? = nil, sourceType: String? = nil,
+                                 sourceText: String? = nil, sourceLineHeightRatio: CGFloat? = nil,
+                                 isList: Bool = false) -> StructuredReadingTextLayout {
         let key = cacheKey as NSString
         if let cached = layoutCache.object(forKey: key) { return cached }
         let fitted = fit(text: text, in: bounds, preferredFontSize: preferredFontSize, heading: heading,
                          backgroundColor: backgroundColor, foregroundColor: foregroundColor, template: template,
                          formulas: formulas, inlineImages: inlineImages, referenceFontSize: referenceFontSize,
                          minimumFontSize: minimumFontSize, firstLineIndent: firstLineIndent, sourceBold: sourceBold,
-                         alignment: alignment, sourceTextLength: sourceTextLength, sourceType: sourceType)
+                         alignment: alignment, sourceTextLength: sourceTextLength, sourceType: sourceType,
+                         sourceText: sourceText, sourceLineHeightRatio: sourceLineHeightRatio, isList: isList)
         let imageCost = inlineImages.values.reduce(0) { total, item in
             let cg = item.image.cgImage(forProposedRect: nil, context: nil, hints: nil)
             let bytes = cg.map { $0.width * $0.height * 4 } ?? Int(item.size.width * item.size.height * 4)

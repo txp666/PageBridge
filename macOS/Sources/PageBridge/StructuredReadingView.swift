@@ -240,7 +240,9 @@ private struct StructuredReadingPageContent: View {
             }
             return ReadingCanvasPlacement(block: block, rect: rect, sourceRect: sourceRect,
                 preferredFontSize: source.fontSizes[block.id] ?? block.estimatedFontSize ?? (block.kind == "heading" ? 18 : 12),
-                alignment: cell?.alignment)
+                alignment: cell?.alignment,
+                liveSourceBold: source.fontBolds[block.id],
+                sourceLineHeightRatio: source.lineHeightRatios[block.id])
         }
         return ZStack(alignment: .topLeading) {
             ReadingPageCanvas(image: source.image, pageSize: source.size, placements: placements,
@@ -319,38 +321,65 @@ private struct StructuredReadingBlockDetails: View {
         return src.isEmpty ? tgt : src
     }
 
+    @ViewBuilder private var actionLinkButtons: some View {
+        if let translated = block.translatedText, !translated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !editing {
+            Button("复制译文") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(translated, forType: .string)
+            }.buttonStyle(.link).fixedSize(horizontal: true, vertical: false)
+        }
+        if !assistantExcerpt.isEmpty, !editing {
+            Button("询问助手") { onAskAssistant(assistantExcerpt) }
+                .buttonStyle(.link).fixedSize(horizontal: true, vertical: false)
+        }
+        if block.canRetranslate && !editing {
+            Button("编辑译文") {
+                draftText = block.inlineMath?.isEmpty == false
+                    ? (block.translatedTemplate ?? block.sourceTemplate ?? block.sourceText)
+                    : (block.translatedText ?? block.sourceText)
+                editError = nil
+                editing = true
+            }.buttonStyle(.link).disabled(isWorkerBusy).fixedSize(horizontal: true, vertical: false)
+        }
+        Button("加入术语…") { onAddTerm(block.translatedText ?? "") }.buttonStyle(.link)
+            .help("把这段里的某个词加入术语表，并重译含该词的段落")
+            .fixedSize(horizontal: true, vertical: false)
+        Button("定位原文", action: onLocate).buttonStyle(.link)
+            .fixedSize(horizontal: true, vertical: false)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                Text(readingKindTitle(block.kind)).font(.headline)
-                if block.editedByUser == true {
-                    Text("已手动编辑").font(.caption).foregroundStyle(.secondary)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    Text(readingKindTitle(block.kind)).font(.headline).fixedSize(horizontal: true, vertical: false)
+                    if block.editedByUser == true {
+                        Text("已手动编辑").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: true, vertical: false)
+                    }
+                    Spacer(minLength: 8)
+                    actionLinkButtons
+                    if block.canRetranslate {
+                        Button(block.canRetry ? "重试此段" : "重新翻译", action: onRetryBlock)
+                            .disabled(isWorkerBusy)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
                 }
-                Spacer()
-                if let translated = block.translatedText, !translated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !editing {
-                    Button("复制译文") {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(translated, forType: .string)
-                    }.buttonStyle(.link)
-                }
-                if !assistantExcerpt.isEmpty, !editing {
-                    Button("询问助手") { onAskAssistant(assistantExcerpt) }.buttonStyle(.link)
-                }
-                if block.canRetranslate && !editing {
-                    Button("编辑译文") {
-                        draftText = block.inlineMath?.isEmpty == false
-                            ? (block.translatedTemplate ?? block.sourceTemplate ?? block.sourceText)
-                            : (block.translatedText ?? block.sourceText)
-                        editError = nil
-                        editing = true
-                    }.buttonStyle(.link).disabled(isWorkerBusy)
-                }
-                Button("加入术语…") { onAddTerm(block.translatedText ?? "") }.buttonStyle(.link)
-                    .help("把这段里的某个词加入术语表，并重译含该词的段落")
-                Button("定位原文", action: onLocate).buttonStyle(.link)
-                if block.canRetranslate {
-                    Button(block.canRetry ? "重试此段" : "重新翻译", action: onRetryBlock)
-                        .disabled(isWorkerBusy)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Text(readingKindTitle(block.kind)).font(.headline).fixedSize(horizontal: true, vertical: false)
+                        if block.editedByUser == true {
+                            Text("已手动编辑").font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: true, vertical: false)
+                        }
+                        Spacer(minLength: 8)
+                        if block.canRetranslate {
+                            Button(block.canRetry ? "重试此段" : "重新翻译", action: onRetryBlock)
+                                .disabled(isWorkerBusy)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                    }
+                    HStack(spacing: 12) {
+                        actionLinkButtons
+                    }
                 }
             }
             if editing {

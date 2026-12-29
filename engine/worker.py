@@ -137,7 +137,7 @@ def token_limit_key(service):
 
 
 def user_agent():
-    version = "0.8.2"
+    version = "0.8.3"
     for candidate in (Path(__file__).resolve().parent.parent / "VERSION.json",
                       Path(__file__).resolve().parent / "VERSION.json"):
         try:
@@ -300,7 +300,7 @@ def parse_request(raw):
         if terms is not None and (not isinstance(terms, str) or len(terms) > glossary.MAX_TEXT):
             raise WorkerError("术语表格式无效或超过 100,000 字符。")
         limit = request.setdefault("limit", 60)
-        if type(limit) is not int or not 1 <= limit <= 150:
+        if type(limit) is not int or not 1 <= limit <= 200:
             raise WorkerError("术语数量上限无效。")
     if request["action"] == "translate":
         if "translateTables" in request and not isinstance(request["translateTables"], bool):

@@ -44,8 +44,12 @@ public sealed partial class MainWindow
         }
         var sourcePicker = LanguagePicker(); var targetPicker = LanguagePicker();
         var languages = new TextBlock { FontSize = 11, Opacity = .65, VerticalAlignment = VerticalAlignment.Center };
-        var languageRow = Row(new TextBlock { Text = "适用语言", FontSize = 12, VerticalAlignment = VerticalAlignment.Center }, sourcePicker,
-                              new TextBlock { Text = "→", VerticalAlignment = VerticalAlignment.Center }, targetPicker, languages);
+        var languageRow = new WrapPanel { HorizontalSpacing = 7, VerticalSpacing = 6 };
+        languageRow.Children.Add(new TextBlock { Text = "适用语言", FontSize = 12, VerticalAlignment = VerticalAlignment.Center });
+        languageRow.Children.Add(sourcePicker);
+        languageRow.Children.Add(new TextBlock { Text = "→", VerticalAlignment = VerticalAlignment.Center });
+        languageRow.Children.Add(targetPicker);
+        languageRow.Children.Add(languages);
         var conflicts = new TextBlock { FontSize = 11, TextWrapping = TextWrapping.Wrap, Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.DarkOrange) };
         string Picked(ComboBox picker) => (picker.SelectedItem as ComboBoxItem)?.Tag as string ?? "";
         void Pick(ComboBox picker, string code) => picker.SelectedItem = picker.Items.OfType<ComboBoxItem>().FirstOrDefault(i => (string)i.Tag == code) ?? picker.Items[0];

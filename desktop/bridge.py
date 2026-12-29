@@ -739,12 +739,12 @@ def document_glossary(store, glossaries, request):
         terms = request.get("terms")
         if not isinstance(terms, list) or not 1 <= len(terms) <= 500 or any(not isinstance(t, dict) for t in terms):
             raise AppError("请提供要加入的术语。")
+        items = [(term.get("source"), term.get("target") or "") for term in terms]
         if glossary_id is None:
             name = Path(doc["name"]).stem + " 术语"
             glossary_id = glossaries.create(name, "", doc.get("reading_source_language") or doc.get("source_language"),
                                             doc.get("reading_target_language") or doc.get("target_language"))["id"]
-        for term in terms:
-            glossaries.add_entry(glossary_id, term.get("source"), term.get("target") or "")
+        glossaries.add_entries(glossary_id, items)
     elif glossaries.find(glossary_id) is None:
         raise AppError("术语表已不存在。")
     linked = list(doc.get("glossary_ids") or [])
@@ -767,7 +767,16 @@ def suggest_terms(request, root):
             profile = services.get(service_id)
             service = worker_service(profile, services.key(service_id))
             glossaries = GlossaryStore(root, ENGINE_ROOT / "glossaries")
-            existing = "\n".join([glossaries.combined_text(doc.get("glossary_ids") or []), glossaries.combined_text([request.get("glossary_id")])])
+            target_id = request.get("glossary_id") or None
+            linked_ids = [gid for gid in (doc.get("glossary_ids") or []) if gid != target_id]
+            parts = []
+            if target_id:
+                if target_text := glossaries.combined_text([target_id]):
+                    parts.append(target_text)
+            if linked_ids:
+                if linked_text := glossaries.combined_text(linked_ids):
+                    parts.append(linked_text)
+            existing = "\n".join(parts)
         envelope = dict(protocolVersion=1, jobId=events.job_id, attemptId=events.attempt_id, action="suggest_terms", inputPath=doc["input_path"],
                         sourceLanguage=doc.get("reading_source_language") or doc.get("source_language") or "en",
                         targetLanguage=doc.get("reading_target_language") or doc.get("target_language") or "zh", service=service)
@@ -775,6 +784,11 @@ def suggest_terms(request, root):
             envelope["readingPath"] = doc["reading_path"]
         if trimmed := _trim_glossary(existing).strip():
             envelope["glossary"] = trimmed
+        if "limit" in request and request["limit"] is not None:
+            limit = request["limit"]
+            if type(limit) is not int or not 1 <= limit <= 200:
+                raise AppError("术语数量上限无效。")
+            envelope["limit"] = limit
         task = start_task(envelope, events)
         task.join()
         if task.cancelled:

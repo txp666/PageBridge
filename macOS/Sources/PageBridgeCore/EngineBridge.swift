@@ -52,6 +52,7 @@ public struct WorkerRequest: Codable, Sendable {
     public var appendPages: Bool?
     public var translateTables: Bool?
     public var parseWorkers: Int?
+    public var limit: Int?
     public var outputPath: String?
     public var kind: String?
     public var documentTitle: String?
@@ -61,7 +62,7 @@ public struct WorkerRequest: Codable, Sendable {
                 pages: String? = nil, service: EngineService? = nil, readingPath: String? = nil,
                 retryBlockIds: [String]? = nil, retryPages: [Int]? = nil, glossary: String? = nil, retryTerms: [String]? = nil,
                 appendPages: Bool? = nil, translateTables: Bool? = nil, parseWorkers: Int? = nil,
-                outputPath: String? = nil, kind: String? = nil,
+                limit: Int? = nil, outputPath: String? = nil, kind: String? = nil,
                 documentTitle: String? = nil, notes: [ExportNotePayload]? = nil) {
         self.jobId = jobID.uuidString; self.attemptId = attemptID.uuidString; self.action = action
         self.inputPath = inputPath; self.outputDirectory = outputDirectory
@@ -69,7 +70,7 @@ public struct WorkerRequest: Codable, Sendable {
         self.pages = pages; self.service = service
         self.readingPath = readingPath; self.retryBlockIds = retryBlockIds; self.retryPages = retryPages; self.glossary = glossary
         self.retryTerms = retryTerms; self.appendPages = appendPages; self.translateTables = translateTables
-        self.parseWorkers = parseWorkers
+        self.parseWorkers = parseWorkers; self.limit = limit
         self.outputPath = outputPath; self.kind = kind
         self.documentTitle = documentTitle; self.notes = notes
     }
@@ -164,11 +165,19 @@ public final class EngineRunner: @unchecked Sendable {
     public init(location: EngineLocation) { self.location = location }
 
     public func run(_ request: WorkerRequest, onEvent: @escaping @Sendable (WorkerEvent) -> Void = { _ in }) async throws -> WorkerEvent {
-        try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                do { continuation.resume(returning: try self.execute(request, onEvent: onEvent)) }
-                catch { continuation.resume(throwing: error) }
+        if Task.isCancelled {
+            cancel()
+            throw BridgeError.cancelled
+        }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    do { continuation.resume(returning: try self.execute(request, onEvent: onEvent)) }
+                    catch { continuation.resume(throwing: error) }
+                }
             }
+        } onCancel: {
+            self.cancel()
         }
     }
 

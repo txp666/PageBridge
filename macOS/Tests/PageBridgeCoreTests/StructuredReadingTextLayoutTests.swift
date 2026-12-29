@@ -118,4 +118,29 @@ final class StructuredReadingTextLayoutTests: XCTestCase {
         XCTAssertGreaterThan(whiteInside, 0)
         XCTAssertEqual(whiteOutside, 0)
     }
+
+    func testCJKProseUsesAiry145LeadingWhenSpacePermitsAndStepsDownBeforeShrinking() throws {
+        let passage = String(repeating: "平均测序深度分析显示该菌株具有显著的基因表达差异。", count: 8)
+        let spacious = StructuredReadingTextLayout.fit(
+            text: passage, in: CGSize(width: 233, height: 300), preferredFontSize: 7.5, heading: false,
+            sourceText: String(repeating: "average sequencing depth was x 300-500 ", count: 10),
+            sourceLineHeightRatio: 1.395
+        )
+        XCTAssertFalse(spacious.overflows)
+        XCTAssertEqual(spacious.fontSize, 7.5, accuracy: 0.01)
+        let style = try XCTUnwrap(spacious.attributedText.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)
+        XCTAssertGreaterThanOrEqual(style.minimumLineHeight, 7.5 * 1.45 - 0.05)
+
+        // Tighter vertical box steps down leading to 1.34 / 1.18 while preserving full 7.5 pt fontSize.
+        let tightHeight = spacious.measuredSize.height * 0.88
+        let tight = StructuredReadingTextLayout.fit(
+            text: passage, in: CGSize(width: 233, height: tightHeight), preferredFontSize: 7.5, heading: false,
+            sourceText: String(repeating: "average sequencing depth was x 300-500 ", count: 10),
+            sourceLineHeightRatio: 1.395
+        )
+        XCTAssertFalse(tight.overflows)
+        XCTAssertEqual(tight.fontSize, 7.5, accuracy: 0.01)
+        let tightStyle = try XCTUnwrap(tight.attributedText.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)
+        XCTAssertLessThan(tightStyle.minimumLineHeight, style.minimumLineHeight)
+    }
 }

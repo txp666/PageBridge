@@ -57,4 +57,23 @@ final class EngineRunnerTests: XCTestCase {
         } catch { guard case BridgeError.cancelled = error else { return XCTFail("Expected cancellation, got \(error)") } }
         XCTAssertLessThan(Date().timeIntervalSince(started), 6, "Must kill the surviving group even after its leader exits")
     }
+    func testSwiftTaskCancellationStopsEngineProcess() async throws {
+        let engine = try runner(body: "emit('ready',0)\ntime.sleep(30)\n")
+        let started = Date()
+        let ready = XCTestExpectation(description: "worker ready")
+        let handle = Task { () -> WorkerEvent in
+            try await engine.run(WorkerRequest(action: "health")) { event in
+                if event.type == "ready" { ready.fulfill() }
+            }
+        }
+        await fulfillment(of: [ready], timeout: 5)
+        handle.cancel()
+        do {
+            _ = try await handle.value
+            XCTFail("Expected cancelled Swift Task to stop EngineRunner")
+        } catch {
+            guard case BridgeError.cancelled = error else { return XCTFail("Expected BridgeError.cancelled, got \(error)") }
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 5, "Cancelling Swift Task must terminate the worker subprocess promptly")
+    }
 }

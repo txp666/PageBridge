@@ -301,6 +301,39 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(trimmed, "alpha\t阿尔法\nbeta\t贝塔")
         self.assertEqual(bridge._trim_glossary("single-long-entry", limit=6), "")
 
+    def test_suggest_terms_forwards_valid_limit_and_rejects_out_of_range(self):
+        from pagebridge.services import ServiceStore, new_profile
+        store = DocumentStore(self.data)
+        doc = store.import_pdf(self.source)
+        profile = new_profile("ollama")
+        profile["model"] = "qwen3"
+        ServiceStore(self.data).save(profile, "")
+        captured = {}
+
+        class FakeTask:
+            cancelled = False
+            error = None
+            result = {"terms": [], "message": "ok"}
+            running = False
+
+            def join(self, timeout=None):
+                return None
+
+        def fake_start(envelope, events):
+            captured["envelope"] = envelope
+            return FakeTask()
+
+        events = []
+        with patch.object(bridge, "emit", events.append), patch.object(bridge, "start_task", side_effect=fake_start):
+            bridge.dispatch(dict(action="suggest_terms", document_id=doc["id"], limit=150), self.data)
+        self.assertEqual(captured["envelope"]["limit"], 150)
+
+        events.clear()
+        with patch.object(bridge, "emit", events.append), patch.object(bridge, "start_task", side_effect=AssertionError("should reject")):
+            bridge.dispatch(dict(action="suggest_terms", document_id=doc["id"], limit=201), self.data)
+        self.assertEqual(events[-1]["type"], "error")
+        self.assertIn("术语数量上限无效", events[-1]["message"])
+
     @unittest.skipIf(os.name == "nt", "Mac-specific protection")
     def test_existing_mac_library_is_rejected_without_reading(self):
         self.data = Path.home() / "Library/Application Support/PageBridge"
