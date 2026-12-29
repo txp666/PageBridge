@@ -14,6 +14,7 @@ import io
 import os
 from pathlib import Path
 import re
+import statistics
 import tempfile
 
 import pymupdf
@@ -28,6 +29,115 @@ from structured_reading import ReadingError, load_reading
 ARTIFACT_TYPE = "reading-export"
 FORMULA_SCALE = 4  # Inline formula crops at 288 dpi.
 SOURCE_REGIONS = ("table", "formula", "figure", "code")
+_CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
+_CAPTION_SOURCE_TYPES = frozenset({"figure_caption", "figure_footnote", "table_caption", "table_footnote"})
+_SENTENCE_ENDINGS = (".", "?", "!", "。", "？", "！")
+
+
+def _has_cjk(text):
+    return bool(_CJK_RE.search(text or ""))
+
+
+def _is_mostly_latin(text):
+    if not text or _has_cjk(text):
+        return False
+    return sum(1 for ch in text if "A" <= ch <= "Z" or "a" <= ch <= "z") >= 8
+
+
+def _optical_size(block, size, is_cjk):
+    src = str(block.get("sourceText", "")).strip()
+    if (is_cjk and block.get("kind") == "text"
+            and block.get("sourceType") not in ("table_cell", *_CAPTION_SOURCE_TYPES)
+            and size > 8.5 and len(src) >= 60 and _is_mostly_latin(src)):
+        factor = max(0.96, 1.0 - 0.02 * (size - 8.5))
+        return max(5.0, size * factor)
+    return size
+
+
+def _leading_tiers(block, is_cjk, source_line_ratio=None):
+    source_type = block.get("sourceType")
+    if source_type == "table_cell":
+        return [(1.22, 0.0), (1.16, 0.0)]
+    if block.get("kind") == "heading":
+        return [(1.28, 0.0), (1.18, 0.0)]
+    if is_cjk:
+        tier1 = min(1.50, max(1.45, (source_line_ratio or 0.0) + 0.04))
+        gap1 = 0.14 if block.get("kind") == "list" or source_type in _CAPTION_SOURCE_TYPES else 0.20
+        return [(tier1, gap1), (1.34, 0.12), (1.18, 0.02)]
+    return [(1.30, 0.16), (1.18, 0.04)]
+
+
+def _use_bold(block, chars):
+    if block.get("kind") == "heading":
+        return True
+    live_bold = source_bold(chars) if chars else None
+    bold = live_bold if live_bold is not None else block.get("sourceBold")
+    if not bold:
+        return False
+    if block.get("sourceType") == "table_cell":
+        return True
+    if block.get("sourceType") in _CAPTION_SOURCE_TYPES:
+        return False
+    src_trimmed = str(block.get("sourceText", "")).strip()
+    return (block.get("kind") == "text" and 0 < len(src_trimmed) < 48
+            and "\n" not in src_trimmed and not src_trimmed.endswith(_SENTENCE_ENDINGS))
+
+
+def _source_line_ratios(page, drawn, regions):
+    """Measure median native baseline spacing / font size per positioned block."""
+    ratios = {}
+    if page.rotation % 360:
+        return ratios
+    lines = []
+    origin = page.rect.tl
+    for native in page.get_text("dict", flags=pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES).get("blocks", []):
+        if native.get("type") != 0:
+            continue
+        for line in native.get("lines", []):
+            spans = [s for s in line.get("spans", []) if s.get("size", 0) > 0 and s.get("text", "").strip()]
+            if not spans:
+                continue
+            box = pymupdf.Rect(line["bbox"]) + (-origin.x, -origin.y, -origin.x, -origin.y)
+            dominant = max(spans, key=lambda s: s["size"])
+            baseline_y = dominant["origin"][1] - origin.y
+            sz = dominant["size"]
+            lines.append((box, baseline_y, sz))
+    for block, rect in zip(drawn, regions):
+        hits = [(y, sz) for box, y, sz in lines if rect.contains((box.tl + box.br) / 2)]
+        if len(hits) < 3:
+            continue
+        med_sz = statistics.median(sz for _, sz in hits)
+        if med_sz <= 0:
+            continue
+        hits.sort(key=lambda item: item[0])
+        baselines = []
+        for y, _ in hits:
+            if not baselines or y - baselines[-1] > 0.35 * med_sz:
+                baselines.append(y)
+        deltas = [b - a for a, b in zip(baselines, baselines[1:]) if 0.95 * med_sz <= (b - a) <= 2.0 * med_sz]
+        if len(deltas) >= 2:
+            ratios[block["id"]] = round(statistics.median(deltas) / med_sz, 3)
+    return ratios
+
+
+def _fit_story(body, archive, rect, css_tiers):
+    """Try every leading tier at full 100% font size before shrinking glyphs."""
+    bounds = pymupdf.Rect(0, 0, rect.width, rect.height)
+    fitted = []
+    for css in css_tiers:
+        story = pymupdf.Story(body, user_css=css, archive=archive)
+        fit = story.fit_scale(bounds, scale_min=1)
+        scale = 1.0 / fit.parameter
+        if fit.parameter <= 1.001:
+            return story, 1.0
+        fitted.append((story, scale))
+    if len(fitted) >= 2:
+        balanced_story, balanced_scale = fitted[-2]
+        compact_story, compact_scale = fitted[-1]
+        if balanced_scale >= compact_scale * 0.95:
+            return balanced_story, balanced_scale
+        return compact_story, compact_scale
+    return fitted[-1]
 
 
 def _color(value):
@@ -162,6 +272,7 @@ def translate_page(document, index, page_result, keep, outlines=()):
     links = page.get_links()
     glyphs, spans = visible_glyphs(page)
     regions = [pymupdf.Rect(block["bbox"]) & area for block in drawn]
+    line_ratios = _source_line_ratios(page, drawn, regions)
     owners = glyph_owners(glyphs, translated if native else drawn)
     if native:
         owned = [glyph for block in drawn for glyph in owners[block["id"]]]
@@ -202,15 +313,9 @@ def translate_page(document, index, page_result, keep, outlines=()):
             for part in _subtract(rect, [hole for hole in holes if hole and not hole.contains(_center(rect))]):
                 fills.append((part, background))
         chars = owners[block["id"]]
-        size = _start_size(block, chars)
-        bold = block.get("sourceBold")
-        if bold is None:
-            bold = source_bold(chars)
-        if bold is None:
-            bold = block["kind"] == "heading"
-        # Restrict synthetic bold stroke to headings and short single-line labels.
-        src_trimmed = str(block.get("sourceText", "")).strip()
-        use_bold = block["kind"] == "heading" or (bool(bold) and len(src_trimmed) < 80 and "\n" not in src_trimmed)
+        is_cjk = _has_cjk(block.get("translatedText", ""))
+        size = _optical_size(block, _start_size(block, chars), is_cjk)
+        use_bold = _use_bold(block, chars)
         indent = block.get("firstLineIndent", 0)
         body = _body(block, images)
         if indent or "<br>" in body:
@@ -222,25 +327,16 @@ def translate_page(document, index, page_result, keep, outlines=()):
         alignment = None
         if cell := page_result.get("cellLayouts", {}).get(block["id"]):
             layout.x0, layout.x1, layout.y1, alignment = cell["left"], cell["right"], rect.y1, cell["alignment"]
-        css_preferred = _css(block, size, background, indent, alignment, line_height=1.28, paragraph_gap=0.16)
-        css_compact = _css(block, size, background, indent, alignment, line_height=1.18, paragraph_gap=0.0)
-        items[use_bold].append((layout, body, css_preferred, css_compact))
+        tiers = _leading_tiers(block, is_cjk, line_ratios.get(block["id"]))
+        css_tiers = [_css(block, size, background, indent, alignment, line_height=lh, paragraph_gap=gap) for lh, gap in tiers]
+        items[use_bold].append((layout, body, css_tiers))
     buffer = io.BytesIO()
     writer = pymupdf.DocumentWriter(buffer)
     weights = [bold for bold in items if items[bold]]
     for bold in weights:
         device = writer.begin_page(area)
-        for rect, body, css_preferred, css_compact in items[bold]:
-            story = pymupdf.Story(body, user_css=css_preferred, archive=archive)
-            # Fit each complete passage and its actual formula images into its region.
-            fit = story.fit_scale(pymupdf.Rect(0, 0, rect.width, rect.height), scale_min=1)
-            scale = 1 / fit.parameter
-            if scale < 0.94:
-                compact_story = pymupdf.Story(body, user_css=css_compact, archive=archive)
-                compact_fit = compact_story.fit_scale(pymupdf.Rect(0, 0, rect.width, rect.height), scale_min=1)
-                compact_scale = 1 / compact_fit.parameter
-                if compact_scale > scale:
-                    story, scale = compact_story, compact_scale
+        for rect, body, css_tiers in items[bold]:
+            story, scale = _fit_story(body, archive, rect, css_tiers)
             story.draw(device, pymupdf.Matrix(scale, 0, 0, scale, rect.x0, rect.y0))
         writer.end_page()
     writer.close()

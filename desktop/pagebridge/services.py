@@ -301,7 +301,7 @@ def _pagebridge_version():
                 return data["version"]
         except (OSError, ValueError, TypeError):
             pass
-    return "0.8.2"
+    return "0.8.3"
 
 
 _USER_AGENT = f"PageBridge/{_pagebridge_version()} (Windows)"

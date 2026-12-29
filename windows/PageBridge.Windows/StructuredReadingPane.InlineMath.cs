@@ -15,7 +15,8 @@ internal sealed partial class StructuredReadingPane
     private readonly record struct MathFragment(string Text, JsonNode? Math);
     private sealed record ScaledAttachment(FrameworkElement Element, double BaseWidth, double BaseHeight, bool IsScriptText, bool IsSup);
 
-    private static readonly FontFamily ReadingFontFamily = new("Segoe UI, Microsoft YaHei");
+    private static readonly FontFamily BodyFontFamily = new("Segoe UI, DengXian, Microsoft YaHei");
+    private static readonly FontFamily HeadingFontFamily = new("Segoe UI, Microsoft YaHei");
 
     // Tokens are supplied by the parser, never inferred from document prose.
     private static IEnumerable<MathFragment> MathFragments(string template, JsonArray spans)
@@ -138,15 +139,72 @@ internal sealed partial class StructuredReadingPane
         return Text(block, "kind") == "heading" ? 18 : 12;
     }
 
+    private static bool HasCjk(string text)
+    {
+        foreach (char ch in text)
+        {
+            if ((ch >= '\u3040' && ch <= '\u30FF') || (ch >= '\u3400' && ch <= '\u9FFF') || (ch >= '\uAC00' && ch <= '\uD7AF'))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool IsMostlyLatin(string text)
+    {
+        if (string.IsNullOrEmpty(text) || HasCjk(text)) return false;
+        int latin = 0;
+        foreach (char ch in text)
+        {
+            if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) latin++;
+        }
+        return latin >= 8;
+    }
+
+    private static bool IsCaptionSourceType(string sourceType) =>
+        sourceType is "figure_caption" or "figure_footnote" or "table_caption" or "table_footnote";
+
+    private static double OpticalFontSize(JsonNode block, double reference, bool isCjk)
+    {
+        string kind = Text(block, "kind"), sourceType = Text(block, "sourceType");
+        string sourceText = Text(block, "sourceText").Trim();
+        if (isCjk && kind == "text" && sourceType != "table_cell" && !IsCaptionSourceType(sourceType)
+            && reference > 8.5 && sourceText.Length >= 60 && IsMostlyLatin(sourceText))
+        {
+            double factor = Math.Max(0.96, 1.0 - 0.02 * (reference - 8.5));
+            return Math.Max(5.0, reference * factor);
+        }
+        return reference;
+    }
+
+    private static (double Leading, double Gap)[] LeadingTiers(JsonNode block, bool isCjk)
+    {
+        string sourceType = Text(block, "sourceType");
+        if (sourceType == "table_cell")
+            return [(1.22, 0.0), (1.16, 0.0)];
+        if (Text(block, "kind") == "heading")
+            return [(1.28, 0.0), (1.18, 0.0)];
+        if (isCjk)
+        {
+            double sourceRatio = block["sourceLineHeightRatio"] is JsonValue v && v.TryGetValue<double>(out double r) && double.IsFinite(r) ? r : 0.0;
+            double tier1 = Math.Clamp(Math.Max(1.45, sourceRatio + 0.04), 1.45, 1.50);
+            double gap1 = Text(block, "kind") == "list" || IsCaptionSourceType(sourceType) ? 0.14 : 0.20;
+            return [(tier1, gap1), (1.34, 0.12), (1.20, 0.04)];
+        }
+        return [(1.30, 0.16), (1.20, 0.04)];
+    }
+
     private static global::Windows.UI.Text.FontWeight ResolveFontWeight(JsonNode block, bool heading)
     {
         if (heading) return Microsoft.UI.Text.FontWeights.SemiBold;
         if (block["sourceBold"]?.GetValue<bool>() == true)
         {
+            string sourceType = Text(block, "sourceType");
+            if (sourceType == "table_cell") return Microsoft.UI.Text.FontWeights.SemiBold;
+            if (IsCaptionSourceType(sourceType)) return Microsoft.UI.Text.FontWeights.Normal;
             string sourceText = Text(block, "sourceText").Trim();
-            bool isShortLabel = (sourceText.Length < 80 && !sourceText.Contains('\n'))
-                || Text(block, "sourceType") == "table_cell";
-            if (isShortLabel) return Microsoft.UI.Text.FontWeights.SemiBold;
+            bool endsSentence = sourceText.Length > 0 && sourceText[^1] is '.' or '?' or '!' or '。' or '？' or '！';
+            if (Text(block, "kind") == "text" && sourceText.Length is > 0 and < 48 && !sourceText.Contains('\n') && !endsSentence)
+                return Microsoft.UI.Text.FontWeights.SemiBold;
         }
         return Microsoft.UI.Text.FontWeights.Normal;
     }
@@ -172,39 +230,36 @@ internal sealed partial class StructuredReadingPane
         return (true, low);
     }
 
-    private static bool FitAdaptive(FrameworkElement text, double width, double height, double initial, double minimum, Action<double, double, double> apply)
+    private static bool FitAdaptive(FrameworkElement text, double width, double height, double initial, double minimum,
+        IReadOnlyList<(double Leading, double Gap)> tiers, Action<double, double, double> apply)
     {
-        const double preferredLeading = 1.30, compactLeading = 1.20;
-        const double preferredGap = 0.18, compactGap = 0.06;
+        // 1. Try every leading tier at full 100% font size before shrinking glyphs.
+        foreach (var (leading, gap) in tiers)
+        {
+            apply(initial, leading, gap);
+            text.Measure(new Size(width, double.PositiveInfinity));
+            if (text.DesiredSize.Height <= height + .01 && text.DesiredSize.Width <= width + .01)
+                return true;
+        }
 
-        // 1. Try full size with comfortable CJK leading first.
-        apply(initial, preferredLeading, preferredGap);
-        text.Measure(new Size(width, double.PositiveInfinity));
-        if (text.DesiredSize.Height <= height + .01 && text.DesiredSize.Width <= width + .01)
-            return true;
-
-        // 2. If bounded tightly, relax leading to compact before shrinking glyph size.
-        apply(initial, compactLeading, compactGap);
-        text.Measure(new Size(width, double.PositiveInfinity));
-        if (text.DesiredSize.Height <= height + .01 && text.DesiredSize.Width <= width + .01)
-            return true;
-
-        // 3. Binary search both leading tiers and prefer comfortable leading when glyph loss < 5%.
-        var pref = FitBestSize(text, width, height, initial, minimum, size => apply(size, preferredLeading, preferredGap));
-        var comp = FitBestSize(text, width, height, initial, minimum, size => apply(size, compactLeading, compactGap));
+        // 2. Binary search balanced vs compact tiers and prefer balanced when glyph loss < 5%.
+        var balancedTier = tiers.Count >= 2 ? tiers[^2] : tiers[0];
+        var compactTier = tiers[^1];
+        var pref = FitBestSize(text, width, height, initial, minimum, size => apply(size, balancedTier.Leading, balancedTier.Gap));
+        var comp = FitBestSize(text, width, height, initial, minimum, size => apply(size, compactTier.Leading, compactTier.Gap));
         if (pref.Fits && (!comp.Fits || pref.Size >= comp.Size * 0.95))
         {
-            apply(pref.Size, preferredLeading, preferredGap);
+            apply(pref.Size, balancedTier.Leading, balancedTier.Gap);
             text.Measure(new Size(width, double.PositiveInfinity));
             return true;
         }
         if (comp.Fits)
         {
-            apply(comp.Size, compactLeading, compactGap);
+            apply(comp.Size, compactTier.Leading, compactTier.Gap);
             text.Measure(new Size(width, double.PositiveInfinity));
             return true;
         }
-        apply(minimum, compactLeading, 0);
+        apply(minimum, compactTier.Leading, 0);
         text.Measure(new Size(width, double.PositiveInfinity));
         return false;
     }
@@ -221,8 +276,13 @@ internal sealed partial class StructuredReadingPane
         TextAlignment? textAlignment = alignment switch { "center" => TextAlignment.Center, "right" => TextAlignment.Right,
             "left" => TextAlignment.Left, _ => null };
         double minimum = Math.Max(5, Math.Min(Text(block, "sourceType") == "table_cell" ? 6.5 : 8, reference * 0.85));
-        double initial = Math.Max(minimum, reference);
+        bool isCjk = HasCjk(Text(block, "translatedText"));
+        double initial = Math.Max(minimum, OpticalFontSize(block, reference, isCjk));
         var weight = ResolveFontWeight(block, heading);
+        var fontFamily = (heading || weight.Weight >= Microsoft.UI.Text.FontWeights.SemiBold.Weight)
+            ? HeadingFontFamily
+            : BodyFontFamily;
+        var tiers = LeadingTiers(block, isCjk);
         var spans = block["inlineMath"] as JsonArray;
         string template = Text(block, "translatedTemplate");
         bool hasMath = spans is { Count: > 0 } && template.Length > 0;
@@ -255,14 +315,14 @@ internal sealed partial class StructuredReadingPane
                 Text = purePlainText,
                 TextWrapping = TextWrapping.Wrap,
                 TextTrimming = TextTrimming.CharacterEllipsis,
-                FontFamily = ReadingFontFamily,
+                FontFamily = fontFamily,
                 FontWeight = weight,
                 Foreground = foreground,
                 LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
                 IsHitTestVisible = false
             };
             if (textAlignment.HasValue) plain.TextAlignment = textAlignment.Value;
-            bool fitsPlain = FitAdaptive(plain, width, height, initial, minimum, (size, leading, _) =>
+            bool fitsPlain = FitAdaptive(plain, width, height, initial, minimum, tiers, (size, leading, _) =>
             {
                 plain.FontSize = size;
                 plain.LineHeight = size * leading;
@@ -275,7 +335,7 @@ internal sealed partial class StructuredReadingPane
         {
             TextWrapping = TextWrapping.Wrap,
             TextTrimming = TextTrimming.CharacterEllipsis,
-            FontFamily = ReadingFontFamily,
+            FontFamily = fontFamily,
             FontWeight = weight,
             Foreground = foreground,
             IsTextSelectionEnabled = false,
@@ -315,7 +375,7 @@ internal sealed partial class StructuredReadingPane
                         var scriptBlock = new TextBlock
                         {
                             Text = segText,
-                            FontFamily = ReadingFontFamily,
+                            FontFamily = fontFamily,
                             FontWeight = weight,
                             Foreground = foreground,
                             FontSize = initial * 0.72,
@@ -370,9 +430,9 @@ internal sealed partial class StructuredReadingPane
             paragraph.Inlines.Add(new InlineUIContainer { Child = picture });
         }
 
-        bool isTextProse = Text(block, "kind") == "text";
+        bool isTextProse = Text(block, "kind") is "text" or "list";
         bool has2DCrops = attachments.Any(a => !a.IsScriptText);
-        bool fits = FitAdaptive(rich, width, height, initial, minimum, (size, leading, paraGap) =>
+        bool fits = FitAdaptive(rich, width, height, initial, minimum, tiers, (size, leading, paraGap) =>
         {
             rich.FontSize = size;
             rich.LineHeight = size * leading;

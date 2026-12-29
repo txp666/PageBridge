@@ -230,7 +230,7 @@ internal sealed class ServiceSettingsView : Grid, IDisposable
         AutomationProperties.SetAutomationId(proxyAddress, "ServiceProxyURL");
         proxyModeField = Field("请求代理", proxyMode); advancedBody.Children.Add(proxyModeField);
         proxyAddressField = Field("HTTP 代理地址", proxyAddress); advancedBody.Children.Add(proxyAddressField);
-        var performance = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 20 };
+        var performance = new WrapPanel { HorizontalSpacing = 20, VerticalSpacing = 12 };
         performance.Children.Add(Field("请求超时（秒）", timeout)); performance.Children.Add(Field("最大并发请求", concurrency));
         advancedBody.Children.Add(performance);
         var perfHint = Copy("本机大模型建议并发 1；在线服务的并发越高，越容易触发速率限制。", 11); perfHint.Foreground = secondary;

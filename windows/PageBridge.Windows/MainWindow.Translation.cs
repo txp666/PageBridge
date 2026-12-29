@@ -74,7 +74,7 @@ public sealed partial class MainWindow
         for (int count = 1; count <= 8; count++) parseWorkers.Items.Add($"{count} 路");
         parseWorkers.SelectedIndex = initial?.ParseWorkers ?? 0;
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(parseWorkers, "MinerU 并行解析");
-        ToolTipService.SetToolTip(parseWorkers, "设置 MinerU 同时解析的最大页数，运行时会根据可用资源调整。");
+        ToolTipService.SetToolTip(parseWorkers, "设置 MinerU 同时解析的最大页数。1–3 路按每路 4 GiB、4–8 路按每路 3 GiB 预留可用内存，运行时按剩余可用内存与核数自动调整。");
         bool draftTables = selected?["reading_translate_tables"]?.GetValue<bool>() ?? true;
         bool chosenTables = initial?.TranslateTables ?? true;
         var tables = new CheckBox { Content = "自动翻译表格", IsChecked = chosenTables, FontSize = 13 };
@@ -95,7 +95,7 @@ public sealed partial class MainWindow
         }
         panel.Children.Add(appendRow);
         panel.Children.Add(Field("MinerU 并行解析", parseWorkers));
-        panel.Children.Add(new TextBlock { Text = "Apple M5 Pro 样本实测，1–3 路中 3 路最快。公式密集页可按文档试用不同路数。", FontSize = 11, Opacity = .65, TextWrapping = TextWrapping.Wrap });
+        panel.Children.Add(new TextBlock { Text = "1–3 路按每路 4 GiB、4–8 路按每路 3 GiB 预留可用内存；本机运行 Ollama 等占用内存时会自动下调路数以防内存溢出。", FontSize = 11, Opacity = .65, TextWrapping = TextWrapping.Wrap });
         panel.Children.Add(tables);
         range.SelectionChanged += (_, _) => UpdateAppend();
         append.Checked += (_, _) => UpdateAppend(); append.Unchecked += (_, _) => UpdateAppend();

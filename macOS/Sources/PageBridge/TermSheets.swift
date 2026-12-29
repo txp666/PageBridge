@@ -99,32 +99,46 @@ struct TermSuggestionsSheet: View {
     let initialGlossaryID: String?
     var onAdded: (String) -> Void = { _ in }
     @Environment(\.dismiss) private var dismiss
+    @AppStorage("PageBridge.termSuggestionLimit") private var limit = 60
     @State private var items: [Item] = []
     @State private var loading = true
     @State private var message: String?
     @State private var glossaryID = ""
     @State private var task: Task<Void, Never>?
+    @State private var runID = 0
 
     struct Item: Identifiable { var suggestion: TermSuggestion; var target: String; var selected = true; var id: String { suggestion.id } }
     private static let newGlossary = "new"
+    private static let limitOptions = [60, 100, 150, 200]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("从文档提取术语").font(.title2.weight(.semibold))
             Text("候选词在本机统计，再请所选模型挑出领域术语并给出常用译法。请逐条核对：取消勾选不需要的，修改不准确的译法；译文留空表示保留原文。")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 10) {
+                Picker("最多提取", selection: $limit) {
+                    ForEach(Self.limitOptions, id: \.self) { count in
+                        Text("\(count) 条").tag(count)
+                    }
+                }
+                .frame(width: 155)
+                Button("重新提取") { startExtraction() }
+                    .controlSize(.small)
+                    .disabled(loading)
+                Spacer()
+                if !loading && !items.isEmpty {
+                    Button("全选") { for index in items.indices { items[index].selected = true } }.controlSize(.small)
+                    Button("全不选") { for index in items.indices { items[index].selected = false } }.controlSize(.small)
+                    Text("已选 \(items.filter(\.selected).count) / \(items.count)").font(.caption).foregroundStyle(.secondary)
+                }
+            }
             if loading {
                 VStack(spacing: 10) { ProgressView(); Text("正在提取术语，长文档可能需要一两分钟…").foregroundStyle(.secondary) }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if items.isEmpty {
                 Text(message ?? "没有找到新的候选术语。").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                HStack {
-                    Button("全选") { for index in items.indices { items[index].selected = true } }.controlSize(.small)
-                    Button("全不选") { for index in items.indices { items[index].selected = false } }.controlSize(.small)
-                    Spacer()
-                    Text("已选 \(items.filter(\.selected).count) / \(items.count)").font(.caption).foregroundStyle(.secondary)
-                }
                 List($items) { $item in
                     HStack(spacing: 10) {
                         Toggle("", isOn: $item.selected).labelsHidden()
@@ -153,16 +167,46 @@ struct TermSuggestionsSheet: View {
         }
         .padding(22).frame(width: 680, height: 560)
         .onAppear {
+            if !Self.limitOptions.contains(limit) { limit = 60 }
             glossaryID = model.writableGlossaries.first(where: { $0.id == initialGlossaryID })?.id ?? Self.newGlossary
-            let linked = model.glossaries.combinedText(model.selectedDocument?.glossaryIDs ?? [])
-            let existing = [linked, model.glossaries.glossary(initialGlossaryID)?.text ?? ""].joined(separator: "\n")
-            task = Task {
-                do {
-                    let terms = try await model.suggestTerms(excluding: existing)
-                    items = terms.map { Item(suggestion: $0, target: $0.target ?? "") }
-                } catch { message = error.localizedDescription }
-                loading = false
+            startExtraction()
+        }
+        .onChange(of: limit) { _, _ in
+            guard runID > 0 else { return }
+            startExtraction()
+        }
+        .onChange(of: glossaryID) { _, _ in
+            guard runID > 0 else { return }
+            startExtraction()
+        }
+        .onDisappear { task?.cancel() }
+    }
+
+    private func startExtraction() {
+        task?.cancel()
+        runID += 1
+        let currentRun = runID
+        let selectedLimit = Self.limitOptions.contains(limit) ? limit : 60
+        let targetGlossary = glossaryID == Self.newGlossary ? nil : glossaryID
+        var excludeIDs: [String] = []
+        if let targetGlossary { excludeIDs.append(targetGlossary) }
+        for id in model.selectedDocument?.glossaryIDs ?? [] where !excludeIDs.contains(id) {
+            excludeIDs.append(id)
+        }
+        let existing = model.glossaries.combinedText(excludeIDs)
+        loading = true
+        message = nil
+        items = []
+        task = Task {
+            do {
+                let terms = try await model.suggestTerms(excluding: existing, limit: selectedLimit)
+                guard !Task.isCancelled, runID == currentRun else { return }
+                items = terms.map { Item(suggestion: $0, target: $0.target ?? "") }
+            } catch {
+                guard !Task.isCancelled, runID == currentRun else { return }
+                message = error.localizedDescription
             }
+            if runID == currentRun { loading = false }
         }
     }
 

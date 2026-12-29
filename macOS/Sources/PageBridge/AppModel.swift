@@ -952,7 +952,7 @@ final class AppModel: ObservableObject {
     }
 
     /// Asks the engine for candidate terms of the selected document; nothing is saved here.
-    func suggestTerms(excluding text: String) async throws -> [TermSuggestion] {
+    func suggestTerms(excluding text: String, limit: Int = 60) async throws -> [TermSuggestion] {
         guard let document = selectedDocument else { throw BridgeError.message("请先选择文档。") }
         guard let service = activeService else { throw BridgeError.message("请先配置翻译服务。") }
         try service.validate()
@@ -963,7 +963,8 @@ final class AppModel: ObservableObject {
                                     sourceLanguage: reading?.sourceLanguage ?? document.sourceLanguage,
                                     targetLanguage: reading?.targetLanguage ?? document.targetLanguage,
                                     service: EngineService(configuration: service, apiKey: apiKey),
-                                    readingPath: document.readingPath, glossary: text.isEmpty ? nil : text)
+                                    readingPath: document.readingPath, glossary: text.isEmpty ? nil : text,
+                                    limit: limit)
         let result = try await EngineRunner(location: try EngineLocation.find()).run(request) { _ in }
         return result.terms ?? []
     }

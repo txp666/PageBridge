@@ -124,3 +124,42 @@ var ollamaReq = ServiceCredentialPolicy.BuildRequest(ollamaProfile, ollamaProfil
 AssertTrue(ollamaReq["apiKey"]?.GetValue<string>() == "", "local Ollama profile sends empty apiKey without failing");
 
 Console.WriteLine("PASS: ServiceCredentialPolicy checks.");
+
+// Issue #43 Item 4 regression: WrapLayout must wrap 6 block action buttons into 2 rows
+// inside 432 px (default FlyoutPresenter) or 540 px without clipping the rightmost button.
+var sixButtons = new (double Width, double Height)[]
+{
+    (76, 30), (76, 30), (76, 30), (84, 30), (76, 30), (76, 30)
+};
+var wrapped432 = WrapLayout.Compute(sixButtons, maxWidth: 432, horizontalSpacing: 8, verticalSpacing: 8);
+AssertTrue(wrapped432.Rects.Count == 6, "WrapLayout returns one rect per button");
+AssertTrue(wrapped432.Width <= 432 + 0.01, "WrapLayout stays within 432 px width");
+AssertTrue(wrapped432.Height > 60, "6 buttons totaling 504 px wrap onto 2 rows at 432 px");
+foreach (var rect in wrapped432.Rects)
+    AssertTrue(rect.X >= 0 && rect.X + rect.Width <= 432 + 0.01, "Every button stays inside 432 px bounds");
+AssertTrue(wrapped432.Rects[5].Y > wrapped432.Rects[0].Y, "Rightmost retry button wraps onto second row");
+
+var wrapped540 = WrapLayout.Compute(sixButtons, maxWidth: 540, horizontalSpacing: 8, verticalSpacing: 8);
+Equal(wrapped540.Height, 30, "6 buttons fit on a single row when 540 px is available");
+AssertTrue(wrapped540.Rects[5].X + wrapped540.Rects[5].Width <= 540 + 0.01, "All 6 buttons stay within 540 px");
+
+var editorButtons = new (double Width, double Height)[] { (60, 30), (118, 30), (84, 30) };
+var rightNarrow = WrapLayout.Compute(editorButtons, maxWidth: 220, horizontalSpacing: 8, verticalSpacing: 8, WrapRowAlignment.Right);
+AssertTrue(rightNarrow.Height > 60, "Right-aligned editor buttons wrap on narrow width");
+Equal(rightNarrow.Rects[1].X + rightNarrow.Rects[1].Width, 220, "First row aligns flush right");
+Equal(rightNarrow.Rects[2].X + rightNarrow.Rects[2].Width, 220, "Wrapped second row aligns flush right");
+
+var oversized = WrapLayout.Compute(new (double, double)[] { (300, 30), (80, 30) }, maxWidth: 200, horizontalSpacing: 8, verticalSpacing: 8);
+Equal(oversized.Rects[0].Y, 0, "Oversized first item does not emit an empty leading row");
+Equal(oversized.Rects[0].Width, 200, "Oversized item clamps arranged width to maxWidth");
+AssertTrue(oversized.Rects[1].Y > 0, "Following item wraps below oversized item");
+
+var emptyWrap = WrapLayout.Compute(Array.Empty<(double, double)>(), maxWidth: 540, horizontalSpacing: 8, verticalSpacing: 8);
+Equal(emptyWrap.Width, 0, "Empty WrapLayout width is 0");
+Equal(emptyWrap.Height, 0, "Empty WrapLayout height is 0");
+
+var unboundedWrap = WrapLayout.Compute(sixButtons, maxWidth: double.PositiveInfinity, horizontalSpacing: 8, verticalSpacing: 8);
+Equal(unboundedWrap.Height, 30, "Infinite width places all items on one row");
+Equal(unboundedWrap.Width, sixButtons.Sum(b => b.Width) + 5 * 8, "Infinite width reports exact single-row natural width");
+
+Console.WriteLine("PASS: WrapLayout checks.");

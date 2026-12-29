@@ -234,15 +234,25 @@ class GlossaryStore:
         self._save()
         return self.get(identifier)
 
-    def add_entry(self, identifier, source, target):
-        """Append one line; a later line for the same term replaces earlier ones in the engine."""
-        if not isinstance(source, str) or not source.strip() or len(source) > MAX_TERM or (target and (not isinstance(target, str) or len(target) > MAX_TERM)):
-            raise AppError("原文不能为空，原文和译文各最多 200 字符。")
+    def add_entries(self, identifier, items):
+        """Atomically validate and append one or more entries in a single save."""
         glossary = self._own(identifier)
+        new_lines = []
+        for source, target in items:
+            if not isinstance(source, str) or not source.strip() or len(source) > MAX_TERM or (target and (not isinstance(target, str) or len(target) > MAX_TERM)):
+                raise AppError("原文不能为空，原文和译文各最多 200 字符。")
+            new_lines.append(line(source, target))
+        if not new_lines:
+            return self.get(identifier)
         text = glossary["text"]
-        glossary["text"] = checked_text(text + ("" if not text or text.endswith("\n") else "\n") + line(source, target) + "\n")
+        prefix = "" if not text or text.endswith("\n") else "\n"
+        glossary["text"] = checked_text(text + prefix + "\n".join(new_lines) + "\n")
         self._save()
         return self.get(identifier)
+
+    def add_entry(self, identifier, source, target):
+        """Append one line; a later line for the same term replaces earlier ones in the engine."""
+        return self.add_entries(identifier, [(source, target)])
 
     def delete(self, identifier):
         self._own(identifier)

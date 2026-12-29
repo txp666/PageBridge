@@ -9,6 +9,7 @@ namespace PageBridge.Windows;
 public sealed partial class MainWindow
 {
     private const string NewGlossaryTag = "new";
+    private static int preferredTermLimit = 60;
 
     /// Own glossaries that suit the open draft's languages, plus "new glossary for this document".
     private async Task<ComboBox> WritableGlossaryPickerAsync(string? preferred)
@@ -125,53 +126,150 @@ public sealed partial class MainWindow
         string serviceId = Text(services, "active_id");
         if (serviceId == "") { status.Text = "请先配置翻译服务。"; return null; }
         var picker = await WritableGlossaryPickerAsync(preferredGlossary);
+        var limitPicker = new ComboBox { Width = 110 };
+        foreach (int option in new[] { 60, 100, 150, 200 })
+            limitPicker.Items.Add(new ComboBoxItem { Content = $"{option} 条", Tag = option });
+        limitPicker.SelectedItem = limitPicker.Items.OfType<ComboBoxItem>().FirstOrDefault(i => i.Tag is int v && v == preferredTermLimit) ?? limitPicker.Items[0];
+        var rerunButton = new Button { Content = "重新提取", FontSize = 12 };
+        var selectAll = new Button { Content = "全选", FontSize = 12 };
+        var selectNone = new Button { Content = "全不选", FontSize = 12 };
+        var selectedCount = new TextBlock { FontSize = 11, Opacity = .65, VerticalAlignment = VerticalAlignment.Center };
+        var selectionBar = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Visibility = Visibility.Collapsed };
+        selectionBar.Children.Add(selectAll); selectionBar.Children.Add(selectNone); selectionBar.Children.Add(selectedCount);
+        var controlsLeft = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        controlsLeft.Children.Add(new TextBlock { Text = "每次最多", FontSize = 12, VerticalAlignment = VerticalAlignment.Center });
+        controlsLeft.Children.Add(limitPicker);
+        controlsLeft.Children.Add(rerunButton);
+        var controlsRow = new Grid();
+        controlsRow.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+        controlsRow.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        controlsRow.Children.Add(controlsLeft);
+        Grid.SetColumn(selectionBar, 1); controlsRow.Children.Add(selectionBar);
+
         var rows = new StackPanel { Spacing = 4 };
         var busy = new StackPanel { Spacing = 10, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 60, 0, 60) };
-        busy.Children.Add(new ProgressRing { IsActive = true, Width = 32, Height = 32 });
+        var busyRing = new ProgressRing { IsActive = true, Width = 32, Height = 32 };
+        busy.Children.Add(busyRing);
         var busyText = new TextBlock { Text = "正在提取术语，长文档可能需要一两分钟…", Opacity = .7 };
         busy.Children.Add(busyText);
-        var list = new ScrollViewer { Content = rows, Height = 330, Visibility = Visibility.Collapsed };
+        var list = new ScrollViewer { Content = rows, Height = 320, Visibility = Visibility.Collapsed };
         var error = new TextBlock { FontSize = 12, TextWrapping = TextWrapping.Wrap, Foreground = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.OrangeRed) };
         var panel = new StackPanel { Spacing = 10, Width = 640 };
         panel.Children.Add(new TextBlock { Text = "候选词在本机统计，再请所选模型挑出领域术语并给出常用译法。请逐条核对：取消勾选不需要的，修改不准确的译法；译文留空表示保留原文。", FontSize = 11, Opacity = .65, TextWrapping = TextWrapping.Wrap });
+        panel.Children.Add(controlsRow);
         panel.Children.Add(busy); panel.Children.Add(list);
         picker.Header = "加入到";
         panel.Children.Add(picker); panel.Children.Add(error);
         var entries = new List<(CheckBox Box, string Source, TextBox Target)>();
         var dialog = new ContentDialog { XamlRoot = root.XamlRoot, Title = "从文档提取术语", Content = panel, PrimaryButtonText = "加入所选术语", CloseButtonText = "取消", DefaultButton = ContentDialogButton.Primary, IsPrimaryButtonEnabled = false };
         dialog.Resources["ContentDialogMaxWidth"] = 720d;
-        using var cancellation = new CancellationTokenSource();
-        dialog.Opened += async (_, _) =>
+
+        void UpdateSelectionSummary()
         {
-            try
+            int checkedCount = entries.Count(e => e.Box.IsChecked == true);
+            selectedCount.Text = $"已选 {checkedCount} / {entries.Count}";
+            dialog.IsPrimaryButtonEnabled = checkedCount > 0;
+        }
+        selectAll.Click += (_, _) => { foreach (var e in entries) e.Box.IsChecked = true; UpdateSelectionSummary(); };
+        selectNone.Click += (_, _) => { foreach (var e in entries) e.Box.IsChecked = false; UpdateSelectionSummary(); };
+
+        CancellationTokenSource? runCts = null;
+        Task? activeRun = null;
+        int runGeneration = 0;
+        bool dialogOpened = false;
+        async Task RunExtractionAsync()
+        {
+            int gen = ++runGeneration;
+            var previousCts = runCts;
+            var previousRun = activeRun;
+            previousCts?.Cancel();
+            if (previousRun is not null)
             {
-                var terms = await backend.SuggestTermsAsync(documentId, serviceId, preferredGlossary, evt => DispatchJobProgressAsync(() =>
-                {
-                    if (cancellation.IsCancellationRequested) return;
-                    if (Text(evt, "message") is { Length: > 0 } message) busyText.Text = message;
-                }), cancellation.Token);
-                foreach (var term in terms.OfType<JsonObject>())
-                {
-                    var row = new Grid { ColumnSpacing = 10 };
-                    row.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-                    row.ColumnDefinitions.Add(new() { Width = new GridLength(220) });
-                    row.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
-                    row.ColumnDefinitions.Add(new() { Width = new GridLength(56) });
-                    var box = new CheckBox { IsChecked = true, MinWidth = 0 };
-                    var label = new TextBlock { Text = Text(term, "source"), VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
-                    var target = new TextBox { Text = Text(term, "target"), PlaceholderText = "保留原文" };
-                    var count = new TextBlock { Text = $"{term["count"]?.GetValue<int>() ?? 0} 次", Opacity = .6, FontSize = 11, VerticalAlignment = VerticalAlignment.Center };
-                    Grid.SetColumn(label, 1); Grid.SetColumn(target, 2); Grid.SetColumn(count, 3);
-                    row.Children.Add(box); row.Children.Add(label); row.Children.Add(target); row.Children.Add(count);
-                    rows.Children.Add(row); entries.Add((box, Text(term, "source"), target));
-                }
-                busy.Visibility = Visibility.Collapsed; list.Visibility = Visibility.Visible;
-                if (entries.Count == 0) { list.Visibility = Visibility.Collapsed; busy.Visibility = Visibility.Visible; busy.Children[0].Visibility = Visibility.Collapsed; busyText.Text = "没有找到新的候选术语。"; }
-                dialog.IsPrimaryButtonEnabled = entries.Count > 0;
+                try { await previousRun; }
+                catch { }
             }
-            catch (OperationCanceledException) { }
-            catch (Exception failure) { if (Application.Current is App app) app.RecordUiException(failure); busy.Visibility = Visibility.Collapsed; error.Text = failure.Message; }
-        };
+            if (gen != runGeneration) return;
+            var cts = new CancellationTokenSource();
+            runCts = cts;
+            int chosenLimit = (limitPicker.SelectedItem as ComboBoxItem)?.Tag is int value ? value : 60;
+            preferredTermLimit = chosenLimit;
+            string? excludeGlossary = PickedGlossary(picker);
+            entries.Clear();
+            rows.Children.Clear();
+            error.Text = "";
+            selectionBar.Visibility = Visibility.Collapsed;
+            list.Visibility = Visibility.Collapsed;
+            busyRing.Visibility = Visibility.Visible;
+            busyText.Text = "正在提取术语，长文档可能需要一两分钟…";
+            busy.Visibility = Visibility.Visible;
+            rerunButton.IsEnabled = false;
+            dialog.IsPrimaryButtonEnabled = false;
+            async Task ExecuteAsync()
+            {
+                try
+                {
+                    var terms = await backend.SuggestTermsAsync(documentId, serviceId, excludeGlossary, evt => DispatchJobProgressAsync(() =>
+                    {
+                        if (gen != runGeneration || cts.IsCancellationRequested) return;
+                        if (Text(evt, "message") is { Length: > 0 } message) busyText.Text = message;
+                    }), cts.Token, chosenLimit);
+                    if (gen != runGeneration || cts.IsCancellationRequested) return;
+                    foreach (var term in terms.OfType<JsonObject>())
+                    {
+                        var row = new Grid { ColumnSpacing = 10 };
+                        row.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+                        row.ColumnDefinitions.Add(new() { Width = new GridLength(220) });
+                        row.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
+                        row.ColumnDefinitions.Add(new() { Width = new GridLength(56) });
+                        var box = new CheckBox { IsChecked = true, MinWidth = 0 };
+                        box.Click += (_, _) => UpdateSelectionSummary();
+                        var label = new TextBlock { Text = Text(term, "source"), VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
+                        var target = new TextBox { Text = Text(term, "target"), PlaceholderText = "保留原文" };
+                        var count = new TextBlock { Text = $"{term["count"]?.GetValue<int>() ?? 0} 次", Opacity = .6, FontSize = 11, VerticalAlignment = VerticalAlignment.Center };
+                        Grid.SetColumn(label, 1); Grid.SetColumn(target, 2); Grid.SetColumn(count, 3);
+                        row.Children.Add(box); row.Children.Add(label); row.Children.Add(target); row.Children.Add(count);
+                        rows.Children.Add(row); entries.Add((box, Text(term, "source"), target));
+                    }
+                    busy.Visibility = Visibility.Collapsed;
+                    if (entries.Count == 0)
+                    {
+                        list.Visibility = Visibility.Collapsed;
+                        selectionBar.Visibility = Visibility.Collapsed;
+                        busy.Visibility = Visibility.Visible;
+                        busyRing.Visibility = Visibility.Collapsed;
+                        busyText.Text = "没有找到新的候选术语。";
+                    }
+                    else
+                    {
+                        list.Visibility = Visibility.Visible;
+                        selectionBar.Visibility = Visibility.Visible;
+                        UpdateSelectionSummary();
+                    }
+                }
+                catch (OperationCanceledException) { }
+                catch (Exception failure)
+                {
+                    if (gen != runGeneration) return;
+                    if (Application.Current is App app) app.RecordUiException(failure);
+                    busy.Visibility = Visibility.Collapsed;
+                    error.Text = failure.Message;
+                }
+                finally
+                {
+                    if (ReferenceEquals(runCts, cts)) runCts = null;
+                    cts.Dispose();
+                    if (gen == runGeneration) rerunButton.IsEnabled = true;
+                }
+            }
+            var current = ExecuteAsync();
+            activeRun = current;
+            await current;
+        }
+
+        limitPicker.SelectionChanged += (_, _) => { if (dialogOpened) _ = RunExtractionAsync(); };
+        picker.SelectionChanged += (_, _) => { if (dialogOpened) _ = RunExtractionAsync(); };
+        rerunButton.Click += (_, _) => _ = RunExtractionAsync();
+        dialog.Opened += (_, _) => { dialogOpened = true; _ = RunExtractionAsync(); };
         string? addedTo = null;
         dialog.PrimaryButtonClick += async (_, args) =>
         {
@@ -187,7 +285,13 @@ public sealed partial class MainWindow
             finally { deferral.Complete(); }
         };
         await ShowDialogAsync(dialog);
-        cancellation.Cancel();
+        runGeneration++;
+        runCts?.Cancel();
+        if (activeRun is not null)
+        {
+            try { await activeRun; }
+            catch { }
+        }
         if (addedTo is not null) await ReloadAsync(documentId);
         return addedTo;
     }

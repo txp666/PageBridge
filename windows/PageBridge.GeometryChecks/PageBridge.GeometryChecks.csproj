@@ -10,5 +10,6 @@
   <ItemGroup>
     <Compile Include="../PageBridge.Windows/PageScrollGeometry.cs" Link="PageScrollGeometry.cs" />
     <Compile Include="../PageBridge.Windows/ServiceCredentialPolicy.cs" Link="ServiceCredentialPolicy.cs" />
+    <Compile Include="../PageBridge.Windows/WrapLayout.cs" Link="WrapLayout.cs" />
   </ItemGroup>
 </Project>

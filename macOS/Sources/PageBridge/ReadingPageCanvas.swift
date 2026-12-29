@@ -8,14 +8,19 @@ struct ReadingCanvasPlacement: Equatable, Identifiable {
     let sourceRect: CGRect
     let preferredFontSize: CGFloat
     var alignment: StructuredReadingCellLayout.Alignment?
+    var liveSourceBold: Bool?
+    var sourceLineHeightRatio: CGFloat?
     var id: String { block.id }
     init(block: StructuredReadingBlock, rect: CGRect, sourceRect: CGRect? = nil, preferredFontSize: CGFloat,
-         alignment: StructuredReadingCellLayout.Alignment? = nil) {
+         alignment: StructuredReadingCellLayout.Alignment? = nil,
+         liveSourceBold: Bool? = nil, sourceLineHeightRatio: CGFloat? = nil) {
         self.block = block
         self.rect = rect
         self.sourceRect = sourceRect ?? rect
         self.preferredFontSize = preferredFontSize
         self.alignment = alignment
+        self.liveSourceBold = liveSourceBold
+        self.sourceLineHeightRatio = sourceLineHeightRatio
     }
     var overlaysTranslation: Bool {
         ["text", "heading", "list"].contains(block.kind) && block.status == "translated"
@@ -97,15 +102,19 @@ final class ReadingPageCanvasView: NSView {
             let template = !formulas.isEmpty ? block.translatedTemplate : nil
             let minimumFont: CGFloat = block.sourceType == "table_cell" ? 6.5 : 8
             let text = block.translatedText ?? ""
+            let effectiveBold = placement.liveSourceBold ?? block.sourceBold
+            let lineRatioTag = placement.sourceLineHeightRatio.map { Int(($0 * 100).rounded()) } ?? 0
             let latexSig = formulas.compactMap(\.latex).joined(separator: "|").hashValue
-            let cacheKey = "v2|\(cacheScope)|\(block.id)|\(text.hashValue)|\(template?.hashValue ?? 0)|\(latexSig)|\(Int((placement.rect.width * 10).rounded()))|\(Int((placement.rect.height * 10).rounded()))|\(Int((placement.preferredFontSize * 10).rounded()))|\(placement.alignment?.rawValue ?? "")|\(block.sourceBold.map { $0 ? 1 : 0 } ?? -1)|\(crops.count)"
+            let cacheKey = "v4|\(cacheScope)|\(block.id)|\(block.kind)|\(text.hashValue)|\(template?.hashValue ?? 0)|\(latexSig)|\(Int((placement.rect.width * 10).rounded()))|\(Int((placement.rect.height * 10).rounded()))|\(Int((placement.preferredFontSize * 10).rounded()))|\(placement.alignment?.rawValue ?? "")|\(effectiveBold.map { $0 ? 1 : 0 } ?? -1)|\(lineRatioTag)|\(crops.count)"
             return (placement.id, StructuredReadingTextLayout.cachedFit(cacheKey: cacheKey, text: text, in: placement.rect.size,
                 preferredFontSize: placement.preferredFontSize, heading: placement.block.kind == "heading",
                 backgroundColor: block.backgroundColor, foregroundColor: block.foregroundColor,
                 template: template, formulas: formulas,
                 inlineImages: crops, minimumFontSize: minimumFont,
-                firstLineIndent: block.firstLineIndent ?? 0, sourceBold: block.sourceBold, alignment: placement.alignment,
-                sourceTextLength: block.sourceText.count, sourceType: block.sourceType))
+                firstLineIndent: block.firstLineIndent ?? 0, sourceBold: effectiveBold, alignment: placement.alignment,
+                sourceTextLength: block.sourceText.count, sourceType: block.sourceType,
+                sourceText: block.sourceText, sourceLineHeightRatio: placement.sourceLineHeightRatio,
+                isList: block.kind == "list"))
         })
         needsDisplay = true
     }

@@ -5,7 +5,7 @@ The original PDF supplies table/formula pictures; model text is never HTML.
 """
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 import copy
 import base64
 import hashlib
@@ -14,12 +14,14 @@ import math
 import os
 from pathlib import Path
 import re
+import statistics
 import tempfile
 import uuid
 from datetime import datetime, timezone
 
 import pymupdf
 from reading_assets import background_path, read_background, read_background_file, valid_background_digest, valid_png_header
+from reading_background import explicit_font_weight
 from reading_formulas import parse_linear_math
 from reading_layout import estimated_font_size, saved_bottom_edges, saved_layouts
 
@@ -577,27 +579,63 @@ def _add_source_font_sizes(page, blocks):
     """
     for block in blocks:
         block.pop("sourceFontSize", None)
+        block.pop("sourceLineHeightRatio", None)
     positioned = [b for b in blocks if b.get("kind") in {"text", "heading", "list"} and b.get("bbox")]
     if not positioned:
         return
     raw = {} if page.rotation % 360 else page.get_text("rawdict", flags=pymupdf.TEXTFLAGS_RAWDICT & ~pymupdf.TEXT_PRESERVE_IMAGES)
+    origin = page.rect.tl
     glyphs = []
+    lines = []
     for native in raw.get("blocks", []):
         for line in native.get("lines", []):
+            line_spans = []
             for span in line.get("spans", []):
                 size = span.get("size", 0)
                 if not isinstance(size, (int, float)) or not math.isfinite(size) or size <= 0:
                     continue
+                span_bold = bool(span.get("flags", 0) & pymupdf.TEXT_FONT_BOLD)
+                if not span_bold:
+                    explicit = explicit_font_weight(span.get("font", ""))
+                    if explicit is not None:
+                        span_bold = explicit
+                    else:
+                        span_bold = None
+                has_visible_char = False
                 for char in span.get("chars", []):
-                    if not char.get("c") or "bbox" not in char:
+                    c = char.get("c")
+                    if not c or "bbox" not in char:
                         continue
-                    rect = pymupdf.Rect(char["bbox"])
-                    glyphs.append(((rect.tl + rect.br) / 2, size))
+                    rect = pymupdf.Rect(char["bbox"]) + (-origin.x, -origin.y, -origin.x, -origin.y)
+                    if not c.isspace():
+                        has_visible_char = True
+                    glyphs.append(((rect.tl + rect.br) / 2, size, span_bold))
+                if has_visible_char and "origin" in span:
+                    line_spans.append((span["origin"][1] - origin.y, size))
+            if line_spans and "bbox" in line:
+                lbox = pymupdf.Rect(line["bbox"]) + (-origin.x, -origin.y, -origin.x, -origin.y)
+                dominant_y, dominant_sz = max(line_spans, key=lambda item: item[1])
+                lines.append(((lbox.tl + lbox.br) / 2, dominant_y, dominant_sz))
+    page_area = pymupdf.Rect(0, 0, page.rect.width, page.rect.height)
     for block in positioned:
-        bounds = pymupdf.Rect(block["bbox"]) & page.rect
-        sizes = sorted(size for point, size in glyphs if bounds.contains(point))
+        bounds = pymupdf.Rect(block["bbox"]) & page_area
+        matched = [(size, bold) for point, size, bold in glyphs if bounds.contains(point)]
+        sizes = sorted(size for size, _ in matched)
         if sizes:
-            block["sourceFontSize"] = sizes[len(sizes) // 2]
+            med_size = sizes[len(sizes) // 2]
+            block["sourceFontSize"] = med_size
+            bold_votes = Counter(bold for _, bold in matched if bold is not None)
+            if bold_votes and sum(bold_votes.values()) * 2 >= len(matched):
+                block["sourceBold"] = bold_votes[True] > bold_votes[False]
+            line_hits = sorted((y, sz) for center, y, sz in lines if bounds.contains(center))
+            if len(line_hits) >= 3 and med_size > 0:
+                baselines = []
+                for y, _ in line_hits:
+                    if not baselines or y - baselines[-1] > 0.35 * med_size:
+                        baselines.append(y)
+                deltas = [b - a for a, b in zip(baselines, baselines[1:]) if 0.95 * med_size <= (b - a) <= 2.0 * med_size]
+                if len(deltas) >= 2:
+                    block["sourceLineHeightRatio"] = round(statistics.median(deltas) / med_size, 3)
         elif estimate := estimated_font_size(block):
             block["sourceFontSize"] = estimate
 

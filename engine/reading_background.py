@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 from collections import Counter
 import math
+import re
 from typing import NamedTuple
 
 import pymupdf
@@ -122,6 +123,31 @@ class SourceGlyph(NamedTuple):
     bold: bool | None
 
 
+_FONT_TOKEN_RE = re.compile(r"[A-Z]+(?=[A-Z][a-z]|\d|$)|[A-Z]?[a-z]+|\d+")
+_BOLD_FONT_TOKENS = frozenset({"bold", "boldmt", "bd", "heavy", "black", "demi", "semibold", "demibold", "extrabold", "ultrabold"})
+_REGULAR_FONT_TOKENS = frozenset({"regular", "light", "thin", "normal", "medium"})
+_SUFFIX_REGULAR_TOKENS = frozenset({"roman", "book"})
+
+
+def explicit_font_weight(font_name: str) -> bool | None:
+    """Infer explicit bold vs regular weight from a PDF font's PostScript name."""
+    if not isinstance(font_name, str) or not font_name:
+        return None
+    base = font_name.split("+")[-1]
+    tokens = {tok.lower() for tok in _FONT_TOKEN_RE.findall(base)}
+    lowered = base.lower()
+    if tokens & _BOLD_FONT_TOKENS or any(tag in lowered for tag in ("bold", "heavy", "black", "demi")):
+        return True
+    if tokens & _REGULAR_FONT_TOKENS:
+        return False
+    parts = re.split(r"[-,_]", base, maxsplit=1)
+    if len(parts) > 1:
+        suffix_tokens = {tok.lower() for tok in _FONT_TOKEN_RE.findall(parts[1])}
+        if suffix_tokens & _SUFFIX_REGULAR_TOKENS:
+            return False
+    return None
+
+
 def _cff_weight(document, xref):
     """Some PDF producers strip all weight information from embedded Type 1 subsets.
     Measure a vertical stem halfway up the actual glyph in em units."""
@@ -167,13 +193,17 @@ def visible_glyphs(page):
         rgb = tuple(round(max(0, min(1, channel)) * 255) for channel in color)
         name = span["font"]
         bold = bool(span["flags"] & pymupdf.TEXT_FONT_BOLD)
-        if not bold and name in cff:
-            if name not in weights:
-                try:
-                    weights[name] = _cff_weight(page.parent, cff[name])
-                except (pymupdf.mupdf.FzErrorBase, RuntimeError, ValueError):
-                    weights[name] = None
-            bold = weights[name]
+        if not bold:
+            explicit = explicit_font_weight(name)
+            if explicit is not None:
+                bold = explicit
+            elif name in cff:
+                if name not in weights:
+                    try:
+                        weights[name] = _cff_weight(page.parent, cff[name])
+                    except (pymupdf.mupdf.FzErrorBase, RuntimeError, ValueError):
+                        weights[name] = None
+                bold = weights[name]
         for unicode_value, _, _, bounds in span["chars"]:
             if not 0 <= unicode_value <= 0x10FFFF or chr(unicode_value).isspace():
                 continue

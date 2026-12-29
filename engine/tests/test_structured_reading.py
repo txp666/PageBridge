@@ -43,6 +43,34 @@ class ReadingUnitTests(unittest.TestCase):
             memory.return_value = SimpleNamespace(available=18 * 1024**3)
             self.assertEqual(reading.parser_worker_count(8), 6)
 
+    def test_parser_worker_plan_reports_memory_cpu_and_page_clamp_reasons(self):
+        with patch.object(reading.os, "cpu_count", return_value=20), patch("psutil.virtual_memory") as memory:
+            memory.return_value = SimpleNamespace(available=int(12.37 * 1024**3))
+            mem_plan = reading.parser_worker_plan(6, eligible_pages=9)
+            self.assertEqual(mem_plan.actual, 4)
+            self.assertEqual(mem_plan.reason, "memory")
+            self.assertEqual(
+                reading.describe_parallelism(mem_plan),
+                "，实开 4/6 路：可用内存 12.4 GiB，按 3 GiB/路预留",
+            )
+            page_plan = reading.parser_worker_plan(6, eligible_pages=2)
+            self.assertEqual(page_plan.actual, 2)
+            self.assertEqual(page_plan.reason, "pages")
+            self.assertEqual(reading.describe_parallelism(page_plan), "，实开 2/6 路：本批共 2 页")
+
+            memory.return_value = SimpleNamespace(available=32 * 1024**3)
+            unclamped = reading.parser_worker_plan(6, eligible_pages=10)
+            self.assertEqual(unclamped.actual, 6)
+            self.assertIsNone(unclamped.reason)
+            self.assertEqual(reading.describe_parallelism(unclamped), "，6 路")
+
+        with patch.object(reading.os, "cpu_count", return_value=8), patch("psutil.virtual_memory") as memory:
+            memory.return_value = SimpleNamespace(available=32 * 1024**3)
+            cpu_auto = reading.parser_worker_plan(None, eligible_pages=10)
+            self.assertEqual(cpu_auto.actual, 2)
+            self.assertEqual(cpu_auto.reason, "cpu")
+            self.assertEqual(reading.describe_parallelism(cpu_auto), "，2 路：按 8 逻辑核分配")
+
     def test_first_line_indent_comes_from_source_lines_in_this_paragraph(self):
         # Source in two columns. The first paragraph starts 18 pt in; the second is flush.
         blocks = [{"type": "text", "content": "First", "bbox": [.05, .1, .45, .3]},

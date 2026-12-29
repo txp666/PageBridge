@@ -1,5 +1,21 @@
 # 版本记录
 
+## 0.8.3 / build 32 — 术语提取上限档位、解析并发透明提示、跨栏续句翻译、详情按钮自动折行与中文行高字重优化
+
+- 升级文档自动术语提取能力：Windows 与 macOS 均开放 `60 / 100 / 150 / 200` 条上限档位与「重新提取」，Windows 同步补齐「全选 / 全不选 / 已选计数」并串行化取消/重提流程；macOS 取消任务立即终止底层引擎进程；引擎在切片前先排除已知术语（含单复数与目标术语表置顶去重），超过 100 条自动分两批筛选（支持 CJK 与稀疏拉丁文错位抽样），并加入前导 `<think>` 剥离、含花括号截断 JSON 抢救与原子批量写入。（#43）
+- 新增 MinerU 本地解析并发路数实时透明提示：当实际并发低于设定值时，进度文案直接说明原因（如「实开 2/6 路：本批共 2 页」或「实开 4/6 路：可用内存 12.4 GiB，按 3 GiB/路预留」），并在双端翻译设置中明确 3–4 GiB/路内存预留说明、移除 Windows 端无关硬件提示。（#43）
+- 新增双栏与跨页断句连续翻译：新增 `reading_continuations` 检测模块，自动识别浮动图注、页眉页脚、侧边水印及图内原生文字避免阻断续句；同页跨栏在不合并 `bbox`、严格锚定逐块 `[[PBM_...]]` 公式与数字归属的前提下执行双 ID 联合翻译，跨页与含链接块提供只读系统级邻块上下文并拦截上下文泄漏；校对批次通过 `continuesFromId` 精准关联同批前驱块。（#43）
+- 修复 Windows 段落详情弹窗右侧按钮裁切问题：放宽 `DetailsFlyout` 容器上限至 `580 px`，引入零依赖自研 `WrapPanel`（含几何单测）使顶部操作栏、译文编辑按钮行、术语表语言行与性能设置行自动折行，彻底解决窄窗口下「重新翻译 / 重试此段」按钮被裁切；macOS 详情弹窗同步升级为 `ViewThatFits` 自适应双行排布。（#43）
+- 优化中文字重与行高可读性：三端及 PDF 导出统一升级为「原字号优先三级自适应行高」（CJK 正文 `1.45x–1.50x → 1.34x → 1.18x/1.20x`），优先维持舒朗行距并在紧框下先逐级降行高再缩字号；Windows 译文正文切换为等线 Regular（`Segoe UI, DengXian, Microsoft YaHei`），优化 `explicit_font_weight`（支持 `Bd/BoldMT` 与样式后缀 `Roman/Book`、混排 `>= 50%` 投票）并按原 PDF 实时修正旧阅读稿误标粗体。（#43）
+
+**English**
+
+- Upgrade automatic terminology extraction: expose `60 / 100 / 150 / 200` limit presets and re-extract on both Windows and macOS, add Select All / Clear / selected count plus serialized cancellation on Windows, tie Swift `Task` cancellation to worker process termination on macOS, exclude known glossary entries (including singular/plural forms, with target glossary prioritized) before candidate slicing, auto-batch `> 100` limits across two calls (including disjoint-sample CJK batches), salvage truncated JSON safely, and write glossary entries atomically. (#43)
+- Surface real-time MinerU parse concurrency diagnostics: report actual vs. requested workers and clamp reasons (page count, available RAM at 3–4 GiB/worker, or logical CPU cores) in progress messages, and align translation sheet guidance on both platforms. (#43)
+- Add cross-column and cross-page continuation translation (`reading_continuations`): transparently skip floating figure captions, running headers/footers, side watermarks, and figure-internal native text; jointly translate same-page cross-column pairs without merging bboxes while strictly preserving per-block inline-math markers and numbers; supply system-level read-only boundary context with leak guards across page breaks and linked blocks; and scope proofreading continuity via `continuesFromId`. (#43)
+- Fix clipped action buttons in the Windows paragraph details flyout: raise `FlyoutPresenter` `MaxWidth` to `580` and add a zero-dependency `WrapPanel` (backed by geometry tests) across details actions, editor actions, glossary language rows, and service performance controls; align macOS with a `ViewThatFits` two-row popover header. (#43)
+- Improve CJK reading leading and font weight across Windows, macOS, and PDF export: adopt scale-1.0-first 3-tier adaptive leading (`1.45x–1.50x → 1.34x → 1.18x/1.20x`) so body prose stays airy before shrinking glyphs; switch Windows body font to DengXian Regular (`Segoe UI, DengXian, Microsoft YaHei`); refine PostScript font-weight detection (`Bd`/`BoldMT`, suffix-only `Roman`/`Book`, `>= 50%` coverage voting); and retroactively override stale `sourceBold` flags on saved drafts. (#43)
+
 ## 0.8.2 / build 31 — 修复 Windows 翻译服务修改名称或模型时误丢已保存 API Key 的问题
 
 - 修复 Windows「翻译服务」编辑已保存配置（如仅修改配置名称、模型 ID、代理、超时或并发数）且 API Key 留空时，仍错误提示「请填写对应厂商的 API Key。」的问题：移除易被 WinUI 3 异步 `TextBox.TextChanged` 回调误触发的 `credentialInvalidated` 锁死标志，改为按 `(provider, kind, 归一化 baseURL)` 与系统凭据存在状态（`saved_key_ids`）无状态判断密钥复用；编辑自定义服务地址时不再误清空已输入的密码框，并同步统一后端测试连接与获取模型的末尾斜杠归一化比对。（#41）

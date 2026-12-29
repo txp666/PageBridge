@@ -375,6 +375,7 @@ internal sealed partial class StructuredReadingPane
         // The presenter has its own ScrollViewer. Disable horizontal scrolling
         // there too, so paragraphs measure against the available popup width.
         var style = new Style { TargetType = typeof(FlyoutPresenter) };
+        style.Setters.Add(new Setter(FrameworkElement.MaxWidthProperty, 580d));
         style.Setters.Add(new Setter(ScrollViewer.HorizontalScrollModeProperty, ScrollMode.Disabled));
         style.Setters.Add(new Setter(ScrollViewer.HorizontalScrollBarVisibilityProperty, ScrollBarVisibility.Disabled));
         style.Setters.Add(new Setter(Control.IsTabStopProperty, true));
@@ -409,7 +410,7 @@ internal sealed partial class StructuredReadingPane
             details.Children.Add(new TextBlock { Text = kind == "code" ? "代码原文" : "原文", FontSize = 12 });
             details.Children.Add(Prose(source, kind == "code" ? 13 : 14, kind == "code"));
         }
-        var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        var actions = new WrapPanel { HorizontalSpacing = 8, VerticalSpacing = 8 };
         var locate = new Button { Content = "定位原文", FontSize = 12 };
         locate.Click += (_, _) => { if (current != generation) return; flyout.Hide(); LocateRequested?.Invoke(pageNumber, bbox?.DeepClone() as JsonArray); };
         actions.Children.Add(locate);
@@ -449,7 +450,7 @@ internal sealed partial class StructuredReadingPane
                 : (translated.Length > 0 ? translated : source);
             var editor = new TextBox { Text = initialEdit, AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 96, MaxHeight = 220, FontSize = 14 };
             var editError = new TextBlock { FontSize = 12, Foreground = new SolidColorBrush(Colors.Firebrick), TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
-            var editorActions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, HorizontalAlignment = HorizontalAlignment.Right };
+            var editorActions = new WrapPanel { HorizontalSpacing = 8, VerticalSpacing = 8, RowAlignment = HorizontalAlignment.Right };
             var cancelEdit = new Button { Content = "取消", FontSize = 12 };
             var saveAndAddTerm = new Button { Content = "保存并加术语…", FontSize = 12 };
             var saveEdit = new Button { Content = "保存译文", FontSize = 12 };
@@ -493,6 +494,7 @@ internal sealed partial class StructuredReadingPane
             actions.Children.Add(edit);
 
             var retry = new Button { Content = (status == "source_fallback" || returnedSource) ? "重试此段" : "重新翻译", FontSize = 12 };
+            AutomationProperties.SetAutomationId(retry, "ReadingBlockRetryButton");
             retry.Click += async (_, _) => { if (current != generation) return; retry.IsEnabled = false; flyout.Hide(); try { if (RetryRequested is not null) await RetryRequested(Text(block, "id")); } finally { if (current == generation) retry.IsEnabled = true; } };
             actions.Children.Add(retry);
         }

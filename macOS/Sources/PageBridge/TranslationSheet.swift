@@ -130,10 +130,10 @@ struct TranslationSheet: View {
                     Text("自动（最多 3 路）").tag(0)
                     ForEach(1...8, id: \.self) { count in Text("\(count) 路").tag(count) }
                 }.labelsHidden().frame(width: Self.pickerWidth, alignment: .leading)
-                .help("设置 MinerU 同时解析的最大页数。")
+                .help("设置 MinerU 同时解析的最大页数。1–3 路按 4 GiB/路、4–8 路按 3 GiB/路预留可用内存，运行时按剩余可用内存与核数自动调整。")
             }
             aligned {
-                hint("Apple M5 Pro 样本实测，1–3 路中 3 路最快。公式密集时可按文档试用更多路数。")
+                hint("1–3 路按 4 GiB/路、4–8 路按 3 GiB/路预留可用内存；运行本地模型等占用内存时会自动按剩余可用内存调整实际路数。")
             }
             aligned {
                 Toggle("自动翻译表格", isOn: appending ? .constant(draft?.translateTables ?? true) : $translateTables)
