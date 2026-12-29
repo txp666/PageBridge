@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using PageBridge.Windows;
 
 // Regression: in a 150-page document, page 113 fell back to page 112 after a
@@ -58,3 +59,68 @@ foreach (double scale in new[] { 1d, 1.25, 1.5, 2 })
     }
 }
 Console.WriteLine($"PASS: {checks} pixel-rounded page-anchor cases.");
+
+// Issue #41 regression: stateless credential reuse must keep saved API keys when renaming
+// or editing non-destination fields, even if WinUI delivers delayed TextChanged events.
+static void AssertTrue(bool condition, string detail)
+{
+    if (!condition) throw new Exception($"FAIL: {detail}");
+}
+static void AssertThrows(Action action, string detail)
+{
+    try { action(); } catch (InvalidOperationException) { return; }
+    throw new Exception($"FAIL: expected InvalidOperationException ({detail})");
+}
+
+var baselineProfile = new JsonObject
+{
+    ["id"] = "11111111-1111-1111-1111-111111111111",
+    ["name"] = "Hy-MT3-Pro",
+    ["provider"] = "custom",
+    ["kind"] = "openai",
+    ["baseURL"] = "https://tokenhub.tencentmaas.com/v1",
+    ["model"] = "hy-mt2-pro"
+};
+var renamedProfile = baselineProfile.DeepClone().AsObject();
+renamedProfile["name"] = "Hy-MT3-Pro-Renamed";
+renamedProfile["model"] = "hy-mt3-pro";
+renamedProfile["baseURL"] = " https://tokenhub.tencentmaas.com/v1/ ";
+
+AssertTrue(ServiceCredentialPolicy.CanReuseSavedKey(renamedProfile, baselineProfile, isNew: false, baselineHasSavedKey: true),
+    "renaming/model edit with equivalent baseURL must reuse saved key");
+var renameReq = ServiceCredentialPolicy.BuildRequest(renamedProfile, baselineProfile, isNew: false, baselineHasSavedKey: true, rawPassword: "");
+AssertTrue(!renameReq.ContainsKey("apiKey"), "reusing saved key must omit apiKey so backend preserves vault secret");
+
+var replacedKeyReq = ServiceCredentialPolicy.BuildRequest(renamedProfile, baselineProfile, isNew: false, baselineHasSavedKey: true, rawPassword: "  sk-new-key  ");
+AssertTrue(replacedKeyReq["apiKey"]?.GetValue<string>() == "sk-new-key", "entering new key must send trimmed replacement apiKey");
+
+var changedUrlProfile = baselineProfile.DeepClone().AsObject();
+changedUrlProfile["baseURL"] = "https://other.example.com/v1";
+AssertTrue(!ServiceCredentialPolicy.CanReuseSavedKey(changedUrlProfile, baselineProfile, isNew: false, baselineHasSavedKey: true),
+    "changing baseURL must require a fresh API key");
+AssertThrows(() => ServiceCredentialPolicy.BuildRequest(changedUrlProfile, baselineProfile, isNew: false, baselineHasSavedKey: true, rawPassword: ""),
+    "changing baseURL with blank password must fail");
+
+var changedProviderProfile = baselineProfile.DeepClone().AsObject();
+changedProviderProfile["provider"] = "openAI";
+AssertThrows(() => ServiceCredentialPolicy.BuildRequest(changedProviderProfile, baselineProfile, isNew: false, baselineHasSavedKey: true, rawPassword: ""),
+    "changing provider with blank password must fail");
+
+AssertThrows(() => ServiceCredentialPolicy.BuildRequest(baselineProfile, baselineProfile, isNew: true, baselineHasSavedKey: true, rawPassword: ""),
+    "new profile with blank password must fail");
+AssertThrows(() => ServiceCredentialPolicy.BuildRequest(baselineProfile, baselineProfile, isNew: false, baselineHasSavedKey: false, rawPassword: ""),
+    "saved profile missing stored vault key must require API key");
+
+var ollamaProfile = new JsonObject
+{
+    ["id"] = "22222222-2222-2222-2222-222222222222",
+    ["name"] = "Ollama",
+    ["provider"] = "ollama",
+    ["kind"] = "ollama",
+    ["baseURL"] = "http://127.0.0.1:11434",
+    ["model"] = "qwen3.5"
+};
+var ollamaReq = ServiceCredentialPolicy.BuildRequest(ollamaProfile, ollamaProfile, isNew: true, baselineHasSavedKey: false, rawPassword: "");
+AssertTrue(ollamaReq["apiKey"]?.GetValue<string>() == "", "local Ollama profile sends empty apiKey without failing");
+
+Console.WriteLine("PASS: ServiceCredentialPolicy checks.");

@@ -8,7 +8,16 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pagebridge.core import AppError
-from pagebridge.services import CredentialVault, ServiceStore, list_models, new_profile, probe_service, validate_profile, worker_service
+from pagebridge.services import (
+    CredentialVault,
+    ServiceStore,
+    list_models,
+    new_profile,
+    probe_service,
+    same_credential_destination,
+    validate_profile,
+    worker_service,
+)
 
 
 class MemoryVault:
@@ -70,13 +79,31 @@ class ServiceTests(unittest.TestCase):
     def test_same_destination_keeps_secret_and_failed_save_rolls_back(self):
         profile = self.profile()
         self.store.save(profile, "old-secret")
+        self.assertEqual(self.store.saved_key_ids(), [profile["id"]])
+        profile["name"] = "Renamed Profile"
         profile["model"] = "different-model"
+        profile["baseURL"] = profile["baseURL"] + "/"
         self.store.save(profile)
         self.assertEqual(self.store.key(profile["id"]), "old-secret")
+        self.assertEqual(self.store.saved_key_ids(), [profile["id"]])
         with patch("pagebridge.services.atomic_json", side_effect=OSError("disk full")):
             with self.assertRaises(OSError):
                 self.store.save(profile, "new-secret")
         self.assertEqual(self.store.key(profile["id"]), "old-secret")
+
+    def test_same_credential_destination_normalization_and_saved_key_ids(self):
+        base = self.profile("custom")
+        base["baseURL"] = "https://tokenhub.tencentmaas.com/v1"
+        renamed = dict(base, name="Hy-MT3-Pro", model="hy-mt2-pro", baseURL=" https://tokenhub.tencentmaas.com/v1/ ")
+        self.assertTrue(same_credential_destination(base, renamed))
+        self.assertFalse(same_credential_destination(base, dict(base, baseURL="https://other.example.com/v1")))
+        self.assertFalse(same_credential_destination(base, dict(base, provider="openAI")))
+        ollama = self.profile("ollama")
+        self.store.save(base, "secret-key")
+        self.store.save(ollama, "")
+        self.assertEqual(self.store.saved_key_ids(), [base["id"]])
+        self.store.save(dict(base, baseURL="https://other.example.com/v1"))
+        self.assertEqual(self.store.saved_key_ids(), [])
 
     def test_remote_http_and_embedded_credentials_rejected(self):
         profile = self.profile()

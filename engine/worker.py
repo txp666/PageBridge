@@ -137,7 +137,7 @@ def token_limit_key(service):
 
 
 def user_agent():
-    version = "0.8.1"
+    version = "0.8.2"
     for candidate in (Path(__file__).resolve().parent.parent / "VERSION.json",
                       Path(__file__).resolve().parent / "VERSION.json"):
         try:

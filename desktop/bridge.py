@@ -40,7 +40,14 @@ from pagebridge import library_search
 from pagebridge import literature
 from pagebridge import updates
 from pagebridge import structured
-from pagebridge.services import ServiceStore, list_models, new_profile, probe_service, worker_service
+from pagebridge.services import (
+    ServiceStore,
+    list_models,
+    new_profile,
+    probe_service,
+    same_credential_destination,
+    worker_service,
+)
 from pagebridge.worker import WorkerTask
 
 
@@ -259,7 +266,7 @@ def network_request(request, root):
                     previous = services.get(profile["id"])
                 except AppError:
                     previous = None
-                if previous and all(previous.get(k) == profile.get(k) for k in ("provider", "kind", "baseURL")):
+                if previous and same_credential_destination(previous, profile):
                     key = services.key(profile["id"])
         else:
             profile = services.get(request["service_id"])
@@ -361,6 +368,7 @@ def dispatch(request, root):
         if action == "profiles":
             services = ServiceStore(root)
             return {"profiles": services.profiles(), "active_id": services.active_id,
+                    "saved_key_ids": services.saved_key_ids(),
                     "credential_storage": services.vault.storage_description}
         if action == "save_profile":
             return ServiceStore(root).save(request["profile"], request.get("apiKey"))
