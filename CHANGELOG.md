@@ -1,5 +1,13 @@
 # 版本记录
 
+## 0.8.2 / build 31 — 修复 Windows 翻译服务修改名称或模型时误丢已保存 API Key 的问题
+
+- 修复 Windows「翻译服务」编辑已保存配置（如仅修改配置名称、模型 ID、代理、超时或并发数）且 API Key 留空时，仍错误提示「请填写对应厂商的 API Key。」的问题：移除易被 WinUI 3 异步 `TextBox.TextChanged` 回调误触发的 `credentialInvalidated` 锁死标志，改为按 `(provider, kind, 归一化 baseURL)` 与系统凭据存在状态（`saved_key_ids`）无状态判断密钥复用；编辑自定义服务地址时不再误清空已输入的密码框，并同步统一后端测试连接与获取模型的末尾斜杠归一化比对。（#41）
+
+**English**
+
+- Fix Windows Translation Service settings falsely prompting for an API key when editing only a saved profile's name, model, proxy, timeout, or concurrency while leaving the API key blank: replace the brittle `credentialInvalidated` latch (which was tripped by WinUI 3's asynchronous `TextBox.TextChanged` event after loading a profile) with stateless destination comparison against `(provider, kind, normalized baseURL)` plus vault-backed `saved_key_ids`; stop clearing the typed API key box while editing a custom Base URL, and align trailing-slash normalization in backend `probe`/`list_models` key reuse. (#41)
+
 ## 0.8.1 / build 30 — 结构化阅读排版可读性升级、双栏滚轮缩放与双语 PDF 导出体积压缩
 
 - 升级结构化阅读页与译文 PDF 的公式、字重与行距排版：新增确定性白名单线性科学符号解析（兼容 MinerU 空格分词公式），将 `OD₆₀₀`、`37°C`、`10 μl`、`τ = 100`、`|λ - 1| ≤ 0.01` 等行内上下标与希腊字母直出为清晰矢量文本并对齐基线（已保存旧译稿无需重译即可自动生效），复杂二维分式与根式升级为 288 DPI 高清裁切并保持基线下沉；修正 CFF 粗体判定阈值，Windows 阅读页改用 `Segoe UI, Microsoft YaHei` 并限制正文字重为常规，全端统一两阶段自适应行距与像素级安全底部空间扩展（`layoutBottomEdges`），移除遮挡正文的悬浮橙色溢出方块。（#38）

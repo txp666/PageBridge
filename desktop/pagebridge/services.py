@@ -31,6 +31,18 @@ from .core import AppError, atomic_json
 PRESETS = provider_presets()
 
 
+def _normalize_base_url(value):
+    return value.strip().rstrip("/") if isinstance(value, str) else ""
+
+
+def same_credential_destination(first, second):
+    if not isinstance(first, dict) or not isinstance(second, dict):
+        return False
+    return (first.get("provider") == second.get("provider")
+            and first.get("kind") == second.get("kind")
+            and _normalize_base_url(first.get("baseURL")) == _normalize_base_url(second.get("baseURL")))
+
+
 def new_profile(provider="ollama"):
     if provider not in PRESETS:
         raise AppError("不支持的服务厂商。")
@@ -193,6 +205,18 @@ class ServiceStore:
         self.get(identifier)
         return self.vault.get(identifier)
 
+    def saved_key_ids(self):
+        ids = []
+        for profile in self._state["profiles"]:
+            if profile.get("kind") == "ollama":
+                continue
+            try:
+                if self.vault.get(profile["id"]):
+                    ids.append(profile["id"])
+            except AppError:
+                continue
+        return ids
+
     def set_active(self, identifier):
         self.get(identifier)
         state = copy.deepcopy(self._state)
@@ -204,7 +228,7 @@ class ServiceStore:
         profile = validate_profile(profile)
         previous = next((p for p in self._state["profiles"] if p["id"] == profile["id"]), None)
         old_key = self.vault.get(profile["id"])
-        destination_changed = previous is not None and any(previous[k] != profile[k] for k in ("provider", "kind", "baseURL"))
+        destination_changed = previous is not None and not same_credential_destination(previous, profile)
         key = ("" if destination_changed else old_key) if api_key is None else api_key.strip()
         self.vault.set(profile["id"], key)
         state = copy.deepcopy(self._state)
@@ -277,7 +301,7 @@ def _pagebridge_version():
                 return data["version"]
         except (OSError, ValueError, TypeError):
             pass
-    return "0.8.1"
+    return "0.8.2"
 
 
 _USER_AGENT = f"PageBridge/{_pagebridge_version()} (Windows)"

@@ -120,6 +120,7 @@ class BridgeTests(unittest.TestCase):
                          {"removed": 0, "failed": 0})
         if os.name != "nt" or os.environ.get("PAGEBRIDGE_TEST_WINDOWS_CREDENTIALS") == "1":
             preset["model"] = "fixture-model"
+            preset["baseURL"] = "https://tokenhub.tencentmaas.com/v1"
             saved = self.send(self.envelope("save_profile", profile=preset, apiKey="fixture-private-key"))
             self.assertTrue(saved["ok"])
             self.assertNotIn("apiKey", saved["result"])
@@ -127,6 +128,18 @@ class BridgeTests(unittest.TestCase):
             listed = self.send(self.envelope("profiles"))["result"]
             self.assertEqual(listed["active_id"], preset["id"])
             self.assertEqual([item["id"] for item in listed["profiles"]], [preset["id"]])
+            self.assertEqual(listed["saved_key_ids"], [preset["id"]])
+            # Issue #41 regression: renaming a saved profile without sending apiKey preserves the stored key.
+            renamed = dict(saved["result"], name="Hy-MT3-Pro", model="hy-mt2-pro")
+            resaved = self.send(self.envelope("save_profile", profile=renamed))
+            self.assertTrue(resaved["ok"])
+            self.assertEqual(resaved["result"]["name"], "Hy-MT3-Pro")
+            listed_after = self.send(self.envelope("profiles"))["result"]
+            self.assertEqual(listed_after["saved_key_ids"], [preset["id"]])
+            # Changing destination without apiKey clears the old key and removes it from saved_key_ids.
+            moved = dict(resaved["result"], baseURL="https://another.example.com/v1")
+            self.assertTrue(self.send(self.envelope("save_profile", profile=moved))["ok"])
+            self.assertEqual(self.send(self.envelope("profiles"))["result"]["saved_key_ids"], [])
             self.assertTrue(self.send(self.envelope("delete_profile", service_id=preset["id"]))["ok"])
             self.assertEqual(self.send(self.envelope("profiles"))["result"]["profiles"], [])
         self.assertEqual(self.process.pid, pid)
@@ -152,6 +165,23 @@ class BridgeTests(unittest.TestCase):
         with patch.object(bridge, "library_lock", lock), patch.object(bridge.cache_storage, "usage_for", usage_for):
             result = bridge.dispatch(dict(action="cache_usage"), self.data)
         self.assertIn("pagePreviews", result)
+
+    def test_network_request_reuses_saved_key_with_trailing_slash_on_base_url(self):
+        if os.name == "nt" and os.environ.get("PAGEBRIDGE_TEST_WINDOWS_CREDENTIALS") != "1":
+            self.skipTest("Avoid mutating real Windows Credential Manager unless explicitly enabled")
+        profile = bridge.new_profile("custom")
+        profile["name"] = "Hy-MT3-Pro"
+        profile["baseURL"] = "https://tokenhub.tencentmaas.com/v1"
+        profile["model"] = "hy-mt2-pro"
+        bridge.dispatch(dict(action="save_profile", profile=profile, apiKey="fixture-saved-key"), self.data)
+        try:
+            with patch.object(bridge, "probe_service", return_value="文档已就绪。") as probe:
+                draft = dict(profile, name="Hy-MT3-Renamed", baseURL="https://tokenhub.tencentmaas.com/v1/")
+                result = bridge.network_request(dict(action="probe", profile=draft), self.data)
+                self.assertEqual(result, "文档已就绪。")
+                self.assertEqual(probe.call_args.args[1], "fixture-saved-key")
+        finally:
+            bridge.dispatch(dict(action="delete_profile", service_id=profile["id"]), self.data)
 
     def test_windows_client_local_actions_match_bridge(self):
         client_path = Path(__file__).resolve().parents[2] / "windows/PageBridge.Windows/BackendClient.cs"

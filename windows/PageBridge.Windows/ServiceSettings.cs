@@ -95,19 +95,21 @@ internal sealed class ServiceSettingsView : Grid, IDisposable
     private readonly Button confirmAccept = SmallButton("放弃更改");
     private TaskCompletionSource<bool>? confirmationResult;
     private List<JsonObject> profiles = [];
+    private HashSet<string> savedKeyIds = new(StringComparer.Ordinal);
     private JsonObject current = new(), baseline = new();
-    private string activeId = "";
-    private bool filling, isNew, manual, credentialInvalidated, disposed, saving, initializing = true;
+    private string activeId = "", lastNormalizedAddress = "", lastKeyPassword = "";
+    private bool filling, isNew, manual, baselineHasSavedKey, disposed, saving, initializing = true;
     private List<string>? discoveredModels;
     private CancellationTokenSource? operation;
     private string? operationKind;
     private Provider ChosenProvider => Providers.First(p => p.Id == Text(current, "provider"));
     private bool IsLocal => Text(current, "kind") == "ollama";
+    private bool CanReuseSavedKey => ServiceCredentialPolicy.CanReuseSavedKey(Capture(), baseline, isNew, baselineHasSavedKey);
     private bool UsesLoopback => IsLocal || (Text(current, "provider") == "custom"
         && Uri.TryCreate(address.Text.Trim(), UriKind.Absolute, out var service)
         && service.DnsSafeHost.ToLowerInvariant() is "localhost" or "127.0.0.1" or "::1");
     private string SelectedProxyMode => (proxyMode.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "system";
-    private bool Dirty => !initializing && current.Count > 0 && (isNew || key.Password.Length > 0 || credentialInvalidated || !JsonNode.DeepEquals(Capture(), baseline));
+    private bool Dirty => !initializing && current.Count > 0 && (isNew || key.Password.Length > 0 || !JsonNode.DeepEquals(Capture(), baseline));
     internal bool IsBusy => initializing || saving || operation is not null;
 
     internal ServiceSettingsView(XamlRoot xamlRoot, BackendClient backend, Action onClose,
@@ -220,7 +222,7 @@ internal sealed class ServiceSettingsView : Grid, IDisposable
         fixedAddress.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         endpoint.IsTextSelectionEnabled = true; fixedAddress.Children.Add(endpoint);
         var custom = SmallButton("使用自定义地址"); Grid.SetColumn(custom, 1); fixedAddress.Children.Add(custom);
-        custom.Click += (_, _) => { CancelOperation(); current = Capture(); current["provider"] = "custom"; InvalidateCredential(); Populate(); advanced.IsExpanded = true; };
+        custom.Click += (_, _) => { CancelOperation(); current = Capture(); current["provider"] = "custom"; discoveredModels = null; ClearKeyBox(); Populate(); advanced.IsExpanded = true; };
         advancedBody.Children.Add(fixedAddress);
         foreach (var (id, title) in new[] { ("system", "跟随系统"), ("direct", "直连（关闭代理）"), ("manual", "手动代理") })
             proxyMode.Items.Add(new ComboBoxItem { Content = title, Tag = id });
@@ -289,7 +291,7 @@ internal sealed class ServiceSettingsView : Grid, IDisposable
                 if (disposed || (provider.SelectedItem as ComboBoxItem)?.Tag?.ToString() != chosen) return;
                 preset["id"] = id; preset["name"] = UniqueName(Text(preset, "name"), id); current = preset;
                 manual = chosen == "custom";
-                InvalidateCredential(); Populate(); advanced.IsExpanded = false;
+                discoveredModels = null; ClearKeyBox(); Populate(); advanced.IsExpanded = false;
                 SetStatus(IsLocal ? "已切换为本机 Ollama。" : "服务已切换，请填写对应厂商的 API Key。");
             }
             catch (Exception error) { SetStatus(error.Message, true); }
@@ -304,9 +306,35 @@ internal sealed class ServiceSettingsView : Grid, IDisposable
         name.TextChanged += (_, _) => { if (!filling) { Changed(); RenderProfiles(); } };
         manualModel.TextChanged += (_, _) => { if (!filling) { PopulateReasoning(); Changed(); } };
         reasoning.SelectionChanged += (_, _) => { if (!filling) Changed(); };
-        address.TextChanged += (_, _) => { if (!filling) { UpdateProxyFields(); InvalidateCredential(); Changed(); } };
-        localAddress.TextChanged += (_, _) => { if (!filling) { InvalidateCredential(); Changed(); } };
-        key.PasswordChanged += (_, _) => { if (!filling) { discoveredModels = null; PopulateModels(); Changed(); } };
+        address.TextChanged += (_, _) =>
+        {
+            if (filling) return;
+            string normalized = ServiceCredentialPolicy.NormalizeBaseUrl(address.Text);
+            if (normalized == lastNormalizedAddress && address.Text == Text(current, "baseURL")) return;
+            if (normalized != lastNormalizedAddress)
+            {
+                lastNormalizedAddress = normalized;
+                discoveredModels = null;
+                PopulateModels();
+            }
+            UpdateProxyFields();
+            Changed();
+        };
+        localAddress.TextChanged += (_, _) =>
+        {
+            if (filling || localAddress.Text == Text(current, "baseURL")) return;
+            discoveredModels = null;
+            PopulateModels();
+            Changed();
+        };
+        key.PasswordChanged += (_, _) =>
+        {
+            if (filling || key.Password == lastKeyPassword) return;
+            lastKeyPassword = key.Password;
+            discoveredModels = null;
+            PopulateModels();
+            Changed();
+        };
         timeout.ValueChanged += (_, _) => { if (!filling) Changed(); };
         concurrency.ValueChanged += (_, _) => { if (!filling) Changed(); };
         proxyMode.SelectionChanged += (_, _) => { if (!filling) { UpdateProxyFields(); Changed(); } };
@@ -347,10 +375,10 @@ internal sealed class ServiceSettingsView : Grid, IDisposable
                 current["name"] = UniqueName(Text(current, "name"));
                 baseline = current.DeepClone().AsObject();
                 isNew = true;
-                credentialInvalidated = false;
+                baselineHasSavedKey = false;
                 discoveredModels = null;
                 manual = false;
-                filling = true; key.Password = ""; filling = false;
+                ClearKeyBox();
                 initializing = false;
                 Populate();
                 advanced.IsExpanded = false;
@@ -382,13 +410,18 @@ internal sealed class ServiceSettingsView : Grid, IDisposable
         var stored = await backend.CallAsync("profiles");
         profiles = stored?["profiles"]?.AsArray().OfType<JsonObject>().Select(p => p.DeepClone().AsObject()).ToList() ?? [];
         activeId = Text(stored, "active_id");
+        if (stored?["saved_key_ids"] is JsonArray ids)
+            savedKeyIds = ids.Select(n => n?.GetValue<string>() ?? "").Where(s => s.Length > 0).ToHashSet(StringComparer.Ordinal);
+        else
+            savedKeyIds = profiles.Where(p => Text(p, "kind") != "ollama").Select(p => Text(p, "id")).Where(s => s.Length > 0).ToHashSet(StringComparer.Ordinal);
     }
 
     private void Load(JsonObject profile)
     {
         CancelOperation(); current = profile.DeepClone().AsObject(); baseline = current.DeepClone().AsObject();
-        isNew = credentialInvalidated = false; discoveredModels = null; manual = Text(current, "provider") == "custom" || Text(current, "model") == "";
-        filling = true; key.Password = ""; filling = false;
+        isNew = false; baselineHasSavedKey = savedKeyIds.Contains(Text(current, "id"));
+        discoveredModels = null; manual = Text(current, "provider") == "custom" || Text(current, "model") == "";
+        ClearKeyBox();
         Populate(); advanced.IsExpanded = false;
     }
 
@@ -398,8 +431,8 @@ internal sealed class ServiceSettingsView : Grid, IDisposable
         {
             CancelOperation(); current = (await backend.CallAsync("new_profile", new JsonObject { ["provider"] = providerId }))!.AsObject();
             current["name"] = UniqueName(Text(current, "name")); baseline = current.DeepClone().AsObject(); isNew = true;
-            credentialInvalidated = false; discoveredModels = null; manual = providerId == "custom";
-            filling = true; key.Password = ""; filling = false;
+            baselineHasSavedKey = false; discoveredModels = null; manual = providerId == "custom";
+            ClearKeyBox();
             Populate(); advanced.IsExpanded = false;
         }
         catch (Exception error) { SetStatus(error.Message, true); }
@@ -410,6 +443,7 @@ internal sealed class ServiceSettingsView : Grid, IDisposable
         filling = true;
         provider.SelectedItem = provider.Items.OfType<ComboBoxItem>().First(p => (string)p.Tag == Text(current, "provider"));
         name.Text = Text(current, "name"); address.Text = localAddress.Text = Text(current, "baseURL");
+        lastNormalizedAddress = ServiceCredentialPolicy.NormalizeBaseUrl(Text(current, "baseURL"));
         manualModel.Text = Text(current, "model");
         timeout.Value = current["timeoutSeconds"]?.GetValue<double>() ?? 120; concurrency.Value = current["concurrency"]?.GetValue<int>() ?? 1;
         hint.Text = ChosenProvider.Hint; endpoint.Text = Text(current, "baseURL");
@@ -419,7 +453,7 @@ internal sealed class ServiceSettingsView : Grid, IDisposable
         keyField.Visibility = IsLocal ? Visibility.Collapsed : Visibility.Visible;
         localAddressField.Visibility = IsLocal ? Visibility.Visible : Visibility.Collapsed;
         fixedAddress.Visibility = !custom && !IsLocal ? Visibility.Visible : Visibility.Collapsed;
-        key.PlaceholderText = !isNew && !credentialInvalidated ? "已保存的密钥留空保持不变" : "粘贴厂商提供的 API Key";
+        key.PlaceholderText = CanReuseSavedKey ? "已保存的密钥留空保持不变" : "粘贴厂商提供的 API Key";
         PopulateModels();
         PopulateReasoning(Text(current, "reasoningEffort"));
         string savedProxyMode = Text(current, "proxyMode");
@@ -484,13 +518,8 @@ internal sealed class ServiceSettingsView : Grid, IDisposable
         return result;
     }
 
-    private JsonObject Request()
-    {
-        if (!IsLocal && (isNew || credentialInvalidated) && string.IsNullOrWhiteSpace(key.Password)) throw new InvalidOperationException("请填写对应厂商的 API Key。");
-        var request = new JsonObject { ["profile"] = Capture() };
-        if (key.Password != "" || credentialInvalidated || IsLocal) request["apiKey"] = IsLocal ? "" : key.Password.Trim();
-        return request;
-    }
+    private JsonObject Request() =>
+        ServiceCredentialPolicy.BuildRequest(Capture(), baseline, isNew, baselineHasSavedKey, key.Password);
 
     private async Task SaveAsync()
     {
@@ -564,11 +593,11 @@ internal sealed class ServiceSettingsView : Grid, IDisposable
         CancelOperation(); ClearResults(); UpdateControls();
     }
 
-    private void InvalidateCredential()
+    private void ClearKeyBox()
     {
-        CancelOperation(); credentialInvalidated = true; discoveredModels = null;
-        var previous = filling; filling = true; key.Password = ""; filling = previous;
-        key.PlaceholderText = "粘贴厂商提供的 API Key";
+        var previous = filling; filling = true;
+        lastKeyPassword = ""; key.Password = "";
+        filling = previous;
     }
 
     private void CancelOperation()
@@ -583,9 +612,11 @@ internal sealed class ServiceSettingsView : Grid, IDisposable
     {
         addButton.IsEnabled = !initializing && !saving;
         if (initializing || current.Count == 0) return;
+        bool canReuse = CanReuseSavedKey;
+        key.PlaceholderText = canReuse ? "已保存的密钥留空保持不变" : "粘贴厂商提供的 API Key";
         modelsButton.Content = operationKind == "models" ? "取消" : "获取模型";
         testButton.Content = operationKind == "probe" ? "取消" : "测试连接";
-        modelsButton.IsEnabled = !saving && operationKind != "probe" && (IsLocal || (!isNew && !credentialInvalidated) || key.Password.Length > 0);
+        modelsButton.IsEnabled = !saving && operationKind != "probe" && (IsLocal || canReuse || key.Password.Trim().Length > 0);
         testButton.IsEnabled = !saving && operationKind != "models";
         networkProgress.IsActive = operation is not null; networkProgress.Visibility = operation is null ? Visibility.Collapsed : Visibility.Visible;
         saveButton.Content = Text(current, "id") == activeId ? "保存配置" : "保存并使用";
